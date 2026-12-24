@@ -140,6 +140,11 @@ async function route(req, res) {
   if (!ready && p.startsWith('/api/')) return json(res, 503, { error: 'Starting up, one moment', starting: true, app: 'android-emulator-online' });
 
   // ---------- apps ----------
+  // The Developer phone reaches this PC's own servers, so only this PC may open it. It has nothing else to change.
+  if ((r = m(/^\/api\/apps\/([\w-]+)(\/.*)?$/)) && r[1] === store.DEV_PHONE) {
+    if (!localAdmin(req)) return json(res, 403, { error: 'The Developer phone only opens on the computer this runs on.' });
+    if (!(req.method === 'GET' && !r[2]) && !(req.method === 'POST' && r[2] === '/sessions')) return json(res, 404, { error: 'Not found' });
+  }
   if (p === '/api/apps' && req.method === 'POST') {
     let name;
     try {

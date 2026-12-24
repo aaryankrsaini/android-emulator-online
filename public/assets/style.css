@@ -490,6 +490,15 @@ body.dragging .drop { background: color-mix(in srgb, var(--signal) 6%, transpare
 .drop.busy { cursor: progress; }
 .form-error { color: var(--danger); font-size: 14px; margin: 14px 2px 0; max-width: 600px; }
 
+/* The Developer phone: a second, quieter way in under the upload box. */
+.dev-way { display: flex; align-items: center; gap: 18px; max-width: 600px; margin-top: 10px; padding: 12px 22px 12px 16px; border-radius: 16px; color: var(--text); text-decoration: none; transition: background-color var(--t2) var(--ease); }
+.dev-way[hidden] { display: none; }
+.dev-way:hover { background: var(--deck); }
+.dev-way:focus-visible { outline: 2px solid var(--signal-line); outline-offset: 2px; }
+.dev-way svg { flex: none; width: 50px; height: 24px; fill: none; stroke: var(--muted); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; transition: stroke var(--t2) var(--ease); }
+.dev-way:hover svg { stroke: var(--signal-line); }
+.dev-way-title { font-size: 15.5px; font-weight: 600; }
+
 /* The phone on the right: a real screen. It is also a way in: click it to choose an APK, drop one on the page and
    it lights up, and while the upload runs the screen fills from the bottom. */
 .hero-device { position: relative; display: flex; justify-content: center; cursor: pointer; }
@@ -843,6 +852,21 @@ body.player:not(.embed) .stage { flex: none; height: calc(100vh - 64px); height:
 .accounts-empty .accounts-tools { margin: 12px 0 0; }
 .accounts-empty { border-radius: 14px; box-shadow: 0 0 0 1px var(--line); padding: 16px; }
 .accounts-empty p { margin: 0 0 12px; font-size: 14px; line-height: 1.55; color: var(--text-2); }
+
+/* ---------- Developer phone: how to connect to it, in the accounts' place (player.js renderDev) ---------- */
+.dev-panel { display: grid; gap: 16px; border-radius: 14px; box-shadow: 0 0 0 1px var(--line); padding: 16px; }
+.menu .dev-panel { box-shadow: none; padding: 10px; }
+.dev-panel h3 { margin: 0 0 6px; font-size: 13.5px; font-weight: 600; color: var(--text); }
+.dev-panel p { margin: 0; font-size: 13.5px; line-height: 1.5; color: var(--text-2); }
+.dev-panel .dev-quiet { color: var(--muted); font-size: 12.5px; }
+.dev-cmd { display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 12px; border-radius: 10px; background: var(--night); box-shadow: inset 0 0 0 1px var(--line); }
+.dev-cmd code { flex: 1; min-width: 0; padding: 5px 0; font: 12.5px/1.5 ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace; color: var(--text); user-select: all; }
+.dev-cmd code span { white-space: nowrap; }
+.dev-cmd .btn { flex: none; height: 30px; font-size: 13px; }
+.dev-ports { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.dev-ports li { padding: 3px 9px; border-radius: 7px; background: var(--deck-2); font: 12.5px/1.5 ui-monospace, 'Cascadia Mono', Consolas, Menlo, monospace; color: var(--text); }
+/* No app of its own to restart or clear. */
+.dev-phone #restartBtn, .dev-phone #clearBtn, .dev-phone #clearBtn + hr { display: none; }
 
 .menu {
   position: absolute;

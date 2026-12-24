@@ -43,6 +43,14 @@
           <span class="drop-progress" id="dropProgress"></span>
         </label>
         <p class="form-error" id="uploadError" hidden></p>
+        <!-- Only on the computer this runs on (home.js): the phone reaches that computer's own servers. -->
+        <a class="dev-way" id="devWay" href="/app/developer" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8.5 8-4 4 4 4M15.5 8l4 4-4 4M13.2 6l-2.4 12"/></svg>
+          <span class="drop-text">
+            <span class="dev-way-title">Developer phone</span>
+            <span class="drop-sub">An empty phone for flutter run, Android Studio or adb. No APK needed.</span>
+          </span>
+        </a>
       </div>
 
       <!-- The phone is a way in too: click it to choose an APK; it lights up while a file is dragged over the page. -->

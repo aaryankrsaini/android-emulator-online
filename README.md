@@ -9,7 +9,7 @@
 Drop an APK on the page and use it on a fresh Android 15 phone right in your browser: tap, swipe, type, sign in as any role with one click.<br>
 Free and self-hosted. It runs on your own computer, and you can share it with others when you want to.
 
-[Quick start](#quick-start) · [Features](#features) · [How it compares](#how-it-compares) · [Using it](#using-it) · [FAQ](#faq)
+[Quick start](#quick-start) · [Update](#update-to-the-latest-version) · [Features](#features) · [How it compares](#how-it-compares) · [Using it](#using-it) · [FAQ](#faq)
 
 <br>
 
@@ -65,6 +65,21 @@ Trying an Android app is clumsy. You sideload an APK onto a phone you have to fi
   </picture>
 </p>
 
+### Developer phone: run your own code on it
+
+Click **Developer phone** on the home page for an empty phone, with no APK to upload. Your computer sees it as a connected Android device:
+
+```bash
+flutter run -d emulator-5620     # the page shows the exact command, ready to copy
+```
+
+- **Works with your tools.** Anything that finds phones through `adb` can use it: Flutter (with hot reload), Android Studio, VS Code, or `adb install`.
+- **`localhost` just works.** The servers running on your computer are reachable at `localhost` on the phone too, so an app that calls `http://localhost:8000` needs no change. The page lists the ports, and servers you start later appear within a few seconds.
+- **Stays awake** while its tab is in the background, and for 2 hours after you close the tab, so your debug session isn't cut off.
+- **Only on your computer.** It can't be opened through a shared link.
+
+See [Run your own code](#run-your-own-code) for the steps.
+
 ### A calm page around the phone
 
 - **Light and dark mode**, following your system until you pick one with the switch in the header.
@@ -81,7 +96,7 @@ Trying an Android app is clumsy. You sideload an APK onto a phone you have to fi
 
 ## Who it's for
 
-- **Developers** trying a build on a clean phone without reaching for a device or Android Studio.
+- **Developers** trying a build on a clean phone, or running a project on one straight from their editor, without reaching for a device or Android Studio.
 - **QA and testers** checking each role of an app without juggling logins or devices.
 - **Agencies and freelancers** showing clients a work-in-progress build with just a link.
 - **Product, design and support teams** who need to see the app as a user sees it.
@@ -123,6 +138,30 @@ The desktop shortcut is added right after `npm install` (and checked again durin
 
 Each person who clones this runs their own copy. Uploaded apps, saved accounts and phone data stay in `data/` on your computer and are never committed.
 
+### Update to the latest version
+
+Already have it? Open a terminal in the project folder and run:
+
+```bash
+npm run live -- stop      # stops the site and every phone (save your work on them first)
+git pull                  # gets the new version
+npm install               # updates the packages, if they changed
+npm run live              # starts it again
+```
+
+Your uploaded apps, saved accounts and settings stay: they live in `data/`, which an update never touches. The phones don't have to be downloaded again.
+
+- **You downloaded the ZIP instead of using `git clone`?** Connect the folder to GitHub once, in place of `git pull` above. From then on `git pull` works. This replaces any edits you made to the project's own files; `data/` stays.
+
+  ```bash
+  git init -b main
+  git remote add origin https://github.com/aaryankrsaini/android-emulator-online.git
+  git fetch origin
+  git checkout -f -B main origin/main
+  ```
+
+- **`git pull` says your local changes would be overwritten?** Run `git stash`, then `git pull` again. `git stash pop` brings your own edits back afterwards.
+
 ## Requirements
 
 | | Minimum | Recommended |
@@ -163,7 +202,7 @@ flowchart LR
   S -- "WebSocket" --> B
 ```
 
-- **Phones** are Android emulators that start read-only from one clean snapshot, so every session gets the same fresh phone and nothing is kept. Each phone is walled off from your computer: apps on it can reach the internet, but not the emulator controls, this server or other phones.
+- **Phones** are Android emulators that start read-only from one clean snapshot, so every session gets the same fresh phone and nothing is kept. Each phone is walled off from your computer: apps on it can reach the internet, but not the emulator controls, this server or other phones. A Developer phone also gets your computer's other local servers as `localhost`, so only run apps you trust on it.
 - **Video** comes from [scrcpy](https://github.com/Genymobile/scrcpy) on the phone and is decoded in the browser with WebCodecs. Each browser gets exactly the size it shows, and late frames are dropped so lag never builds up.
 - **The Light phone draws every app.** It is Google's test-device image, which switches off drawing for ordinary Android screens to save CPU; the phones switch it back on, so the on-screen keyboard and apps not drawn with their own engine show too.
 - **Sign-in, PIN and OTP screens show** instead of going black. Android hides screens an app marks as secure from any capture, and Android 15 also hides password and code boxes while the screen is captured. The phones turn the second off, and they use a slightly changed scrcpy-server (`vendor/scrcpy-server-v5.0.1-secure`, changes in the `.patch` next to it) that captures through a secure display, which these root test phones are allowed to make. If Android ever refuses, it captures the normal way. A screenshot of such a screen, which Android hands back black, saves the live picture instead.
@@ -193,6 +232,16 @@ flowchart LR
 **Tidy.** After every phone closes, its temporary disk files and other leftovers are removed. Your apps, accounts and saved sign-ins are kept.
 
 **Several phones at once.** Each app you open, and each extra tab while the first is still open, gets its own phone, as many as your computer's memory holds. Reopening a tab you just closed continues that phone.
+
+### Run your own code
+
+1. Click **Developer phone** on the home page. An empty phone opens, and the panel beside it shows its name, for example `emulator-5620`.
+2. Copy the command from the panel and run it in your project: `flutter run -d emulator-5620`. In Android Studio or VS Code, pick that name in the list of devices instead. For an APK you already built: `adb -s emulator-5620 install -r app.apk`.
+3. Call your local backend at `localhost`, as on your computer. The panel lists the ports the phone can reach.
+
+- **Which ports.** Ports 80, 443 and 1024 to 49151, except the ones Windows and the phones use themselves. This site's own port (`3000`) is never available there. If your backend uses 3000 too, start it first: the desktop shortcut and `npm run live` then move this site to the next free port.
+- **Back and Home on a Light phone.** It has no home screen, so your app comes straight back. After Back it starts again as last installed; press `r` in the `flutter run` terminal to load your latest changes again.
+- **Ending it.** Everything on the phone is wiped when you press **End session**, or 2 hours after you close its tab (`DEV_IDLE_MINUTES`).
 
 ### Colours
 
@@ -232,7 +281,7 @@ No. Phones are drawn on the CPU, which is why a few fast cores matter more than 
 Only if you open it to them: see [Share it beyond your computer](#share-it-beyond-your-computer). Their device only needs a modern browser; all the work happens on the computer that runs this.
 
 **Is my data safe?**
-Uploaded apps and saved accounts stay in `data/` on your computer. Every phone is wiped when its session ends, apps on a phone cannot reach your computer, and only you see account passwords.
+Uploaded apps and saved accounts stay in `data/` on your computer. Every phone is wiped when its session ends, apps on a phone cannot reach this site or the controls of the phones, and only you see account passwords. A Developer phone can also reach the other local servers on your computer, so only run code you trust on it.
 
 **Does the phone have the Play Store?**
 No. Phones use Google's *Google APIs* image, so apps that use Google sign-in, Maps or notifications work, but there is no Play Store.
@@ -251,6 +300,8 @@ Not yet.
 <br>
 
 - **The app says it is offline.** Phones go online through your computer's internet. Standard phones use mobile data and Light phones use Wi-Fi, and a phone that wakes from a freeze is only handed back once its internet works. If it persists, end the session and open the app again.
+- **`flutter run` says `JAVA_HOME is not set`.** Flutter needs a JDK to build Android apps. Install one (JDK 17 suits most projects) and point Flutter to it once: `flutter config --jdk-dir "<folder of the JDK>"`.
+- **A local server is missing from the Developer phone.** It has to listen on `localhost` (`127.0.0.1`, `::1`) or on all addresses, not only on your network address. A port an app on the phone already uses itself is left out too.
 - **Phones are slow.** Check that virtualization is on, run one phone at a time (`MAX_DEVICES=1`), and close heavy programs. On Windows, run `scripts\defender-exclusions.ps1` once as administrator so Defender stops scanning every file the emulator touches.
 - **One app screen is black, the rest shows.** The app marks that screen as secure. The phones show such screens, but only with `vendor/scrcpy-server-v5.0.1-secure`; check that the file is there and that `SCRCPY_SERVER` is not set to another file.
 - **The phone screen stays black in another browser.** It is not on `https://` or `localhost`, so the browser will not decode video. Use the tunnel above.
@@ -278,7 +329,8 @@ Put them in `data/settings.json` (it stays on your computer), for example `{ "MA
 | `DEFAULT_PHONE` | `standard` (`light` under 12 GB) | Kind of phone you get unless you choose |
 | `SESSION_MINUTES` | `0` | Maximum session length. `0` means no limit |
 | `IDLE_SECONDS` | `120` | Shut a phone down this long after its tab closes |
-| `PAUSE_HIDDEN_SECONDS` | `60` | A phone whose tab is in the background keeps running this long, then its video stops and it is frozen |
+| `PAUSE_HIDDEN_SECONDS` | `60` | A phone whose tab is in the background keeps running this long, then its video stops and it is frozen (a Developer phone is not frozen) |
+| `DEV_IDLE_MINUTES` | `120` | A Developer phone keeps running this long after its tab closes. `0` = until you end it |
 | `MAX_SESSIONS_PER_IP` | `2` | Phones per visitor through a shared address (no limit on the computer it runs on) |
 | `MAX_UPLOAD_MB` | `1024` | Largest upload |
 | `VIDEO_MAX_SIZE` / `VIDEO_MIN_SIZE` | `1024` / `640` | Stream size limits (long edge, px). `720` is smoother on slower machines |
@@ -315,12 +367,14 @@ server/pool.js       phones: start, hand out, freeze, wake, replace, wall off fr
 server/winctl.js     freezes and wakes phone processes on Windows in milliseconds
 server/sessions.js   one phone session: install (or find it installed in advance), launch, stream, sign in, screen size
 server/autologin.js  reads the screen and fills sign-in forms
+server/devports.js   this computer's servers as localhost on a Developer phone
 server/scrcpy.js     video stream and touch/keyboard input
 server/apk.js        reads app name, icon and package from uploads
 server/store.js      uploaded apps and their test accounts (data/apps/)
 server/crashinfo.js  explains phone crashes
 public/              home page (index.html), phone page (app.html), two phones (duo.html)
 public/assets/       styles, scripts and self-hosted fonts
+test/                automated tests (npm test)
 scripts/             setup, live/stop, desktop shortcut, ARM translation for the Light phone
 vendor/              scrcpy-server (plus the secure-screen build and its patch), accessibility helper, test photos
 ```

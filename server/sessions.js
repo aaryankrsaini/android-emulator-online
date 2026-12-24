@@ -2,6 +2,7 @@
 const cfg = require('./config');
 const store = require('./store');
 const { adb, shell, screencap } = require('./adb');
+const { PortMirror } = require('./devports');
 const { ScrcpyStream, MSG } = require('./scrcpy');
 const fs = require('fs');
 const path = require('path');
@@ -31,6 +32,13 @@ function friendlyInstallError(text) {
   for (const [re, msg] of INSTALL_ERRORS) if (re.test(text)) return msg;
   const code = (text.match(/INSTALL_[A-Z_]+/) || [])[0];
   return code ? `Android refused to install the app (${code}).` : 'Android could not install this app.';
+}
+
+// The app someone is developing on a Developer phone: the one installed or updated last. `list` has a line per app,
+// "<time> <package>" (see SessionManager.devApp); our own screen helper is not one.
+function newestApp(list) {
+  const apps = [...String(list).matchAll(/^(\d+) ([\w.]+)\s*$/gm)].filter((m) => !m[2].startsWith('io.appium.'));
+  return apps.length ? apps.reduce((a, b) => (+b[1] >= +a[1] ? b : a))[2] : null;
 }
 
 class Session {
@@ -64,6 +72,7 @@ class Session {
       phones: Object.keys(cfg.PHONES),
       screen: screenDp(this.display && this.display.size), // upright size, in the units a browser's device view uses
       display: this.display || null, // the screen the phone was last told to take (the page waits briefly for the video to match)
+      ...(this.app.dev && this.device ? { dev: { serial: this.device.serial, ports: this.ports || [], idleMinutes: cfg.DEV_IDLE_MINUTES } } : null),
       ...(this.closeTab ? { close: true } : null), // ended from the "phones in use" list: the page closes its tab
     };
   }
@@ -82,8 +91,9 @@ function screenDp(size) {
 }
 
 class SessionManager {
-  constructor(pool) {
+  constructor(pool, { ports = new PortMirror() } = {}) {
     this.pool = pool;
+    this.ports = ports; // this PC's servers as localhost on Developer phones
     this.sessions = new Map();
     this.libs = new Map(); // app id -> its native libraries per processor type (see apk.nativeLibs)
     pool.prepareSpare = (device) => this.preinstall(device);    pool.on('change', () => {
@@ -133,7 +143,7 @@ class SessionManager {
       // No phone free and no room for another: their phones whose tabs are closed make room now, instead of after
       // IDLE_SECONDS.
       if (!this.pool.canServe(cfg.avdFor(kind))) {
-        for (const s of own) if (s.seen && !s.client) this.end(s, "This phone's tab was closed, and its memory was needed for a new phone.");
+        for (const s of own) if (s.seen && !s.client && !s.app.dev) this.end(s, "This phone's tab was closed, and its memory was needed for a new phone.");
       }
     } else {
       const mine = this.active().filter((s) => s.ip === ip);
@@ -148,7 +158,7 @@ class SessionManager {
     // The screen chosen on the page, applied before the app opens (see setup).
     if (display && (display.size === 'tablet' || display.orient === 'landscape')) session.wantDisplay = display;
     this.sessions.set(session.id, session);
-    log('session', `${session.id.slice(0, 6)} created for ${app.package} (${session.phone} phone${local ? ', on this PC' : ''})`);
+    log('session', `${session.id.slice(0, 6)} created for ${app.package || app.name} (${session.phone} phone${local ? ', on this PC' : ''})`);
     this.persistSoon();
     this.armIdle(session);
     this.run(session).catch((err) => {
@@ -221,6 +231,10 @@ class SessionManager {
         if (x.state === 'running') {
           Object.assign(s, { state: 'running', signedInAs: x.signedInAs, display: x.display || undefined });
           log('session', `${s.id.slice(0, 6)} restored on ${device.serial} after a restart`);
+          if (app.dev) {
+            this.useAsDevPhone(s, device);
+            continue;
+          }
           if (!device.paused) this.useAngle(s); // phones from before GUEST_ANGLE: from the app's next start
           if (!device.paused) this.warmSignIn(s, device); // a sign-in right after a restart starts at once too
         } else {
@@ -386,8 +400,65 @@ class SessionManager {
     return true;
   }
 
+  // ---------- the Developer phone ----------
+
+  // An empty phone for code run from this PC: nothing is installed or opened on it, only made ready.
+  async setupDev(session) {
+    const { device } = session;
+    const gone = () => session.state === 'ended' || session.device !== device;
+    if (!device) return;
+    session.displayReady = false;
+    device.settingUp = true;
+    try {
+      this.setState(session, 'launching', 'Getting your Developer phone ready');
+      this.useAsDevPhone(session, device);
+      if (device.setupDone) await device.setupDone.catch(() => {}); // walled off from this PC's private ports first
+      // A spare has recent uploads installed in advance. They go now: later could remove the same app just put there
+      // from an editor, and an upload signed with another key would stop that one from installing at all.
+      await Promise.all([...(device.installing || new Map()).values()].map((i) => i.promise.catch(() => {})));
+      const others = Object.keys(device.installedApps || {}).filter((pkg) => SAFE_NAME.test(pkg));
+      if (others.length) await shell(device.serial, others.map((pkg) => `pm uninstall '${pkg}' >/dev/null 2>&1`).join('; '), { timeout: 60000 }).catch(() => {});
+      device.installedApps = {};
+      this.pool.save();
+      if (gone()) return;
+      session.displayReady = true;
+      if (session.wantDisplay) await this.setDisplay(session, session.wantDisplay.size, session.wantDisplay.orient).catch(() => {});
+      if (gone()) return;
+      if (session.client) this.startStream(session);
+      this.setState(session, 'running');
+      log('session', `${session.id.slice(0, 6)} Developer phone ready on ${device.serial}, ${((Date.now() - session.createdAt) / 1000).toFixed(1)}s after it was asked for`);
+      this.hasEmptyHome(device).catch(() => {});
+      this.pool.finishPostLaunch(device);
+    } finally {
+      device.settingUp = false;
+      this.pool.maintain();
+    }
+  }
+
+  useAsDevPhone(session, device) {
+    // The sign-in helper holds Android's test connection, which tests run from an editor need for themselves.
+    device.noHelper = true;
+    if (device.a11y) device.a11y.stop();
+    // Every app draws through ANGLE here (see useAngle): which one will run is not known yet.
+    if (cfg.GUEST_ANGLE) shell(device.serial, 'settings put global angle_gl_driver_all_angle 1', { timeout: 10000 }).catch(() => {});
+    this.ports.watch(device.serial, (ports) => {
+      session.ports = ports;
+      this.broadcast(session);
+    });
+  }
+
+  // The app being developed on it, with the screen that opens it; null while there is none.
+  async devApp(device) {
+    const list = await shell(device.serial, `pm list packages -3 -f | sed 's/^package://' | while read -r l; do echo "$(stat -c %Y "\${l%=*}") \${l##*=}"; done`, { timeout: 10000 });
+    const pkg = newestApp(list);
+    if (!pkg) return null;
+    const out = await shell(device.serial, `cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER '${pkg}'`, { timeout: 10000 });
+    const m = /^([\w.]+)\/([\w.$]+)\s*$/m.exec(out);
+    return m && m[1] === pkg ? { package: pkg, activity: m[2] } : null;
+  }
+
   async run(session) {
-    await this.chooseKind(session, this.pool.knownAbis(cfg.avdFor(session.phone)));
+    if (!session.app.dev) await this.chooseKind(session, this.pool.knownAbis(cfg.avdFor(session.phone)));
     if (session.state === 'ended') return;
     let device = await this.pool.acquire(session);
     if (session.state === 'ended') return void this.pool.release(device);
@@ -412,6 +483,7 @@ class SessionManager {
 
   // Install the app on the session's phone and open it (also used to resume a session after a restart).
   async setup(session) {
+    if (session.app.dev) return this.setupDev(session);
     const { app, device } = session;
     // If the phone crashes meanwhile, the session moves to a fresh phone (recover) and runs setup again there.
     // From then on this run has nothing left to do: it must not end or change the session.
@@ -553,8 +625,10 @@ class SessionManager {
   }
 
   async bringToFront(session) {
-    const { app, device } = session;
-    if (!device || !SAFE_NAME.test(app.package)) return;
+    const { device } = session;
+    if (!device) return;
+    const app = session.app.dev ? await this.devApp(device) : session.app;
+    if (!app || !SAFE_NAME.test(app.package)) return;
     if (!(app.activity && SAFE_NAME.test(app.activity))) return this.launch(session);
     // NEW_TASK | RESET_TASK_IF_NEEDED with MAIN/LAUNCHER: exactly what tapping the app's icon sends.
     await shell(device.serial, `am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n '${app.package}/${app.activity}' >/dev/null 2>&1`, { timeout: 15000 });
@@ -582,6 +656,7 @@ class SessionManager {
     log('session', `${session.id.slice(0, 6)} phone crashed; moving to a fresh phone`);
     this.stopStream(session);
     clearTimeout(session.timers.shot);
+    if (session.app.dev && session.device) this.ports.unwatch(session.device.serial);
     this.dropStates(session.device);
     session.device = null;
     session.streamRetries = 0;
@@ -595,7 +670,7 @@ class SessionManager {
     session.touched = false; // the app on the fresh phone has not been used yet
     clearTimeout(session.timers.displayWarn);
     session.loginEpoch = (session.loginEpoch || 0) + 1;
-    this.broadcast(session, { type: 'notice', text: 'The phone crashed. Starting a fresh one with your app.' });
+    this.broadcast(session, { type: 'notice', text: session.app.dev ? 'The phone crashed. Starting a fresh one. Run your app again when it is ready.' : 'The phone crashed. Starting a fresh one with your app.' });
     this.setState(session, 'queued', 'Starting a fresh phone');
     this.run(session).catch((err) => this.end(session, err.message, true));
   }
@@ -1136,6 +1211,7 @@ class SessionManager {
   // or opened would stall until the visitor came back; setup freezes it itself when it finishes), nor while a sign-in runs.
   armPause(session) {
     clearTimeout(session.timers.pause);
+    if (session.app.dev) return; // an editor may be connected: a frozen phone would hang it
     session.timers.pause = setTimeout(() => {
       const d = session.device;
       if (session.client || session.login || !d || session.state === 'ended' || d.settingUp) return;
@@ -1159,7 +1235,7 @@ class SessionManager {
       session.timers.pause = setTimeout(() => {
         if (!session.hidden) return;
         this.stopStream(session);
-        if (!session.login && session.device && !session.device.settingUp) this.pool.pause(session.device);
+        if (!session.login && session.device && !session.device.settingUp && !session.app.dev) this.pool.pause(session.device);
       }, cfg.PAUSE_HIDDEN_SECONDS * 1000);
     } else if (session.device && session.client) {
       if (session.stream && !session.device.paused) return; // still live: nothing to restart
@@ -1171,9 +1247,11 @@ class SessionManager {
   armIdle(session) {
     if (session.state === 'ended') return;
     clearTimeout(session.timers.idle);
+    const coding = session.app.dev && session.seen;
+    if (coding && !cfg.DEV_IDLE_MINUTES) return;
     session.timers.idle = setTimeout(() => {
       if (!session.client) this.end(session, 'Nobody was connected, so the phone was shut down.');
-    }, cfg.IDLE_SECONDS * 1000);
+    }, Math.min(2 ** 31 - 1, coding ? cfg.DEV_IDLE_MINUTES * 60000 : cfg.IDLE_SECONDS * 1000));
   }
 
   startStream(session) {
@@ -1327,7 +1405,7 @@ class SessionManager {
         this.resizeStream(session, m.max);
         break;
       case 'app':
-        if (m.k === 'restart' || m.k === 'clear') this.appAction(session, m.k).catch(() => {});
+        if (!session.app.dev && (m.k === 'restart' || m.k === 'clear')) this.appAction(session, m.k).catch(() => {});
         break;
       case 'login':
         if (typeof m.a === 'string') this.loginAs(session, m.a).catch(() => {});
@@ -1358,6 +1436,7 @@ class SessionManager {
     this.stopStream(session);
     this.pool.cancel(session);
     if (session.device) {
+      if (session.app.dev) this.ports.unwatch(session.device.serial);
       this.pool.release(session.device); // first: the phone must never stay "in use" with no session
       this.dropStates(session.device);
     }
@@ -1366,7 +1445,7 @@ class SessionManager {
     log('session', `${session.id.slice(0, 6)} ended: ${reason}`);
     this.persistSoon();
     // Keep the record briefly so a reconnecting page learns why it ended.
-    setTimeout(() => this.sessions.delete(session.id), 10 * 60000);
+    setTimeout(() => this.sessions.delete(session.id), 10 * 60000).unref();
   }
 
   async endAll() {
@@ -1374,4 +1453,4 @@ class SessionManager {
   }
 }
 
-module.exports = { SessionManager };
+module.exports = { SessionManager, Session, newestApp };

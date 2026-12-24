@@ -5,6 +5,9 @@
   const fileInput = $('file');
   let busy = false;
 
+  // The Developer phone opens only on the computer this runs on (the server checks it too).
+  $('devWay').hidden = !['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+
   // ---------- upload ----------
   function setDrop(title, sub, progress) {
     $('dropTitle').textContent = title;

@@ -57,6 +57,42 @@ function execOut(serial, command, timeoutMs = 15000) {
   });
 }
 
+// One adb reverse request about a phone ("list-forward", "forward:norebind:tcp:1;tcp:1", "killforward:tcp:1"), asked
+// directly for the same reason as execOut: a Developer phone's ports are looked at every few seconds (devports.js).
+function reverse(serial, command, { port = 5037, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1');
+    let buf = Buffer.alloc(0);
+    let sent = false;
+    const request = (s) => sock.write(`${Buffer.byteLength(s).toString(16).padStart(4, '0')}${s}`);
+    const done = (err, text) => {
+      sock.destroy();
+      if (err) reject(err);
+      else resolve(text);
+    };
+    // The phone's answer: OKAY, for a list followed by its length and text; or FAIL, a length and the reason.
+    const finish = () => {
+      const text = buf.toString();
+      const fail = /FAIL[0-9a-f]{4}([\s\S]*)/i.exec(text);
+      if (fail) return done(new Error(fail[1].trim() || 'adb refused'));
+      if (!text.startsWith('OKAY')) return done(new Error('adb closed the connection'));
+      done(null, text.replace(/^(OKAY)+/, '').replace(/^[0-9a-f]{4}/i, ''));
+    };
+    sock.setTimeout(timeoutMs, () => done(new Error('adb did not answer')));
+    sock.on('error', done);
+    sock.on('connect', () => request(`host:transport:${serial}`));
+    sock.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      if (sent || buf.length < 4) return;
+      if (buf.subarray(0, 4).toString() !== 'OKAY') return finish();
+      buf = buf.subarray(4);
+      sent = true;
+      request(`reverse:${command}`);
+    });
+    sock.on('end', finish);
+  });
+}
+
 async function screencap(serial) {
   try {
     const png = await execOut(serial, 'screencap -p');
@@ -66,4 +102,4 @@ async function screencap(serial) {
   return stdout;
 }
 
-module.exports = { adb, shell, screencap };
+module.exports = { adb, shell, screencap, reverse };

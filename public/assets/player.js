@@ -15,6 +15,10 @@
   const slot = /^[12]$/.test(params.get('slot') || '') ? params.get('slot') : '';
   const storeKey = `handset.session.${appId}${slot ? `.${slot}` : ''}`;
   if (embed) document.body.classList.add('embed');
+  // The Developer phone: an empty phone for code run from this PC, with how to connect to it where the accounts are.
+  const isDev = appId === 'developer';
+  let dev = null; // { serial, ports, idleMinutes }, once it has a phone
+  if (isDev) document.body.classList.add('dev-phone');
   const canvas = $('canvas');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   const screenEl = $('screen');
@@ -687,9 +691,9 @@
       parts.push(segmented('Screen size', [['phone', 'Phone'], ['tablet', 'Tablet']], displayPref.size, (v) => chooseDisplay('size', v)));
       parts.push(segmented('Orientation', [['portrait', 'Portrait'], ['landscape', 'Landscape']], orientNow(), (v) => chooseDisplay('orient', v)));
       parts.push(el('hr', { class: 'kind-sep' }));
-      parts.push(action('New phone', 'This app on another phone, in a new tab', () => window.open(`${location.pathname}?new=1`, '_blank', 'noopener')));
+      parts.push(action('New phone', isDev ? 'Another Developer phone, in a new tab' : 'This app on another phone, in a new tab', () => window.open(`${location.pathname}?new=1`, '_blank', 'noopener')));
       // The left phone carries on with this one cleanly via slot 1 storage (no extra phone booted); the right one is new.
-      if (displayPref.size !== 'tablet') {
+      if (displayPref.size !== 'tablet' && !isDev) {
         parts.push(action('Two phones side by side', 'This phone and a new one, on one page', () => {
           try {
             if (sessionId) sessionStorage.setItem(`handset.session.${appId}.1`, sessionId);
@@ -702,7 +706,7 @@
           location.href = `/duo/${appId}`;
         }));
       }
-      parts.push(action('Copy link', 'Anyone who opens it gets their own phone', copyLink));
+      if (!isDev) parts.push(action('Copy link', 'Anyone who opens it gets their own phone', copyLink));
     }
     $('deviceMenu').replaceChildren(...parts);
     $('device').hidden = !parts.length || state === 'missing' || state === 'unsupported';
@@ -766,7 +770,7 @@
     } catch {}
     if (kind === phoneNow) return;
     switchingKind = true; // a second click while the first is switching must not start a second phone
-    toast(`Starting a ${kindName(kind).toLowerCase()} phone with your app…`);
+    toast(`Starting a ${kindName(kind).toLowerCase()} phone${isDev ? '' : ' with your app'}…`);
     try {
       if (sessionId) await api(`/api/sessions/${sessionId}`, { method: 'DELETE' }).catch(() => {});
       await startNew();
@@ -928,6 +932,10 @@
         setState(msg.state, msg);
         if (inUse && msg.state !== was) inUse.refresh(); // the list's line for this phone (starting, running, ended)
         onPhoneStatus(msg);
+        if (isDev && JSON.stringify(msg.dev || null) !== JSON.stringify(dev)) {
+          dev = msg.dev || null;
+          renderAccounts();
+        }
         expectApplied(msg.display);
         // A phone that just became ready (not one we only reconnected to): give it the chosen screen.
         if (msg.state === 'running' && !['running', 'reconnecting', 'replaced'].includes(was)) applyDisplay();
@@ -1607,7 +1615,49 @@
     toast('Accounts can be added on the computer this runs on, or in the browser this app was uploaded from.', 7000);
   }
 
+  // A Developer phone has no accounts: their place says how to run code on it.
+  function devContent() {
+    if (!dev) return [el('div', { class: 'dev-panel' }, el('p', {}, 'The command to run your code appears here once the phone is ready.'))];
+    const command = (title, text) =>
+      el('div', {},
+        el('h3', {}, title),
+        el('div', { class: 'dev-cmd' },
+          el('code', {}, ...text.split(' ').flatMap((word, i) => [i ? ' ' : '', el('span', {}, word)])), // wraps between words only
+          el('button', {
+            class: 'btn btn-quiet',
+            type: 'button',
+            'aria-label': `Copy: ${text}`,
+            onclick: async () => toast((await copy(text)) ? 'Copied. Paste it in your project\u2019s terminal.' : 'Could not copy the command'),
+          }, 'Copy')));
+    const hours = dev.idleMinutes / 60;
+    const left = !dev.idleMinutes ? 'until you end it' : hours >= 1 ? `for ${+hours.toFixed(1)} hour${hours === 1 ? '' : 's'}` : `for ${dev.idleMinutes} minutes`;
+    return [
+      el('div', { class: 'dev-panel' },
+        command('Run a Flutter project', `flutter run -d ${dev.serial}`),
+        command('Install an APK', `adb -s ${dev.serial} install -r app.apk`),
+        el('p', {}, `Android Studio and VS Code list it as ${dev.serial}.`, phoneNow === 'light' ? ' The screen stays empty until your app opens.' : ''),
+        el('div', {},
+          el('h3', {}, 'localhost on this phone'),
+          dev.ports.length
+            ? el('ul', { class: 'dev-ports' }, ...dev.ports.map((p) => el('li', {}, String(p))))
+            : el('p', {}, 'No local servers are running. Start one, and your app reaches it at localhost.')),
+        el('p', { class: 'dev-quiet' }, `It stays awake while this tab is in the background. If you close the tab, it keeps running ${left}.`)),
+    ];
+  }
+  function renderDev() {
+    const wasShown = !$('accounts').hidden;
+    $('accountsTitle').textContent = 'Run your code on it';
+    $('accounts').setAttribute('aria-label', 'Connect to this phone');
+    $('accounts').hidden = false;
+    $('acct').hidden = false;
+    $('acctBtnLabel').textContent = 'Connect';
+    $('accountsList').replaceChildren(...devContent());
+    acctMenu.replaceChildren(...devContent());
+    if (!wasShown) layout();
+  }
+
   function renderAccounts() {
+    if (isDev) return renderDev();
     const accounts = (app && app.accounts) || [];
     const show = accounts.length > 0 || canManage();
     const wasShown = !$('accounts').hidden;
@@ -1651,7 +1701,7 @@
   }
   $('acctBtn').addEventListener('click', (e) => {
     e.stopPropagation();
-    if (!app.accounts.length && canManage()) return openEditor();
+    if (!isDev && !app.accounts.length && canManage()) return openEditor();
     acctMenu.hidden = !acctMenu.hidden;
     $('acctBtn').setAttribute('aria-expanded', String(!acctMenu.hidden));
   });
@@ -2084,7 +2134,11 @@
     }, () => {});
     try {
       ({ app } = await api(`/api/apps/${appId}`));
-    } catch {
+    } catch (e) {
+      if (isDev && e.status === 403) {
+        $('appName').textContent = 'Developer phone';
+        return setState('unsupported', { message: 'Not available from here', sub: e.message });
+      }
       $('appName').textContent = 'App not found';
       return setState('missing');
     }
@@ -2097,10 +2151,10 @@
     app.accounts = app.accounts || [];
     renderDevice(); // "Make default" depends on app.canManage
     renderAccounts();
-    prefetchEditor();
+    if (!isDev) prefetchEditor();
     render();
     // History: this app goes to the top of "Your apps", which is listed below the phone (scroll down).
-    Handset.library.touch(appId);
+    if (!isDev) Handset.library.touch(appId);
     if (!embed) Handset.loadLibrary().then((apps) => Handset.renderLibrary(apps, $('apps'), $('library'), { current: appId }));
 
     await videoP;

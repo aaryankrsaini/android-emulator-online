@@ -154,6 +154,9 @@ module.exports = {
   // After the tab closes (or loses connection), keep the phone this long so a refresh or a dropped
   // connection picks up the same phone. Then it is shut down to free the memory.
   IDLE_SECONDS: num('IDLE_SECONDS', 120),
+  // A Developer phone keeps running this long after its tab closes (someone may still be coding on it, or the browser
+  // put its tab to sleep). 0 = until it is ended.
+  DEV_IDLE_MINUTES: num('DEV_IDLE_MINUTES', 120),
   MAX_SESSIONS_PER_IP: num('MAX_SESSIONS_PER_IP', 2),
   MAX_UPLOAD_MB: num('MAX_UPLOAD_MB', 1024),
 

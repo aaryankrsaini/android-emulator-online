@@ -26,7 +26,13 @@ const cache = new Map();
 const dirOf = (id) => path.join(APPS_DIR, id);
 const validId = (id) => typeof id === 'string' && /^[\w-]{6,40}$/.test(id);
 
+// The Developer phone: an empty phone for code run from this PC (flutter run, Android Studio, adb). It is opened like
+// an app, but has no files and no accounts, and is never listed among the uploaded ones.
+const DEV_PHONE = 'developer';
+const devPhone = { id: DEV_PHONE, dev: true, name: 'Developer phone', icon: { kind: 'image', url: '/assets/dev-phone.svg' }, accounts: [] };
+
 function get(id) {
+  if (id === DEV_PHONE) return devPhone;
   if (!validId(id)) return null;
   if (cache.has(id)) return cache.get(id);
   // Falls back to the previous copy (meta.json.bak) if the file is missing or damaged, so a power cut while saving
@@ -91,6 +97,7 @@ function setRemoved(id, removed) {
 
 function publicView(meta) {
   if (!meta) return null;
+  if (meta.dev) return { ...meta, screenshot: null };
   const { ownerHash, files, accounts: _accounts, loginTexts: _loginTexts, fillMode: _fillMode, ...rest } = meta;
   const base = `/api/apps/${meta.id}/files/`;
   let icon = null;
@@ -350,4 +357,4 @@ function saveScreenshot(id, png) {
 
 const installFiles = (meta) => meta.files.map((f) => path.join(dirOf(meta.id), f));
 
-module.exports = { get, listLocal, recent, setRemoved, publicView, createFromUpload, remove, filePath, saveScreenshot, installFiles, validId, ownerAccounts, setAccounts, account, stateFile, rememberLoginTexts, rememberFillMode };
+module.exports = { DEV_PHONE, get, listLocal, recent, setRemoved, publicView, createFromUpload, remove, filePath, saveScreenshot, installFiles, validId, ownerAccounts, setAccounts, account, stateFile, rememberLoginTexts, rememberFillMode };

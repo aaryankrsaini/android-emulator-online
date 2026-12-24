@@ -10,7 +10,8 @@ const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const cfg = require('./config');
 const { adb, shell } = require('./adb');
-const { run, sleep, log, readJson, writeFileSafe, FORWARD_PORTS } = require('./util');
+const { run, sleep, log, readJson, writeFileSafe } = require('./util');
+const { privateRanges } = require('./devports');
 const a11y = require('./a11y');
 const crashinfo = require('./crashinfo');
 const winctl = require('./winctl');
@@ -938,7 +939,7 @@ class DevicePool extends EventEmitter {
   // so apps can still reach a development server running on this PC. Needs root: every phone runs `adb root`.
   async isolate(device) {
     if (device.isolated) return;
-    const ports = ['5037', String(cfg.PORT), '5554:5683', '6402', `${FORWARD_PORTS[0]}:${FORWARD_PORTS[1]}`, '49152:65535'];
+    const ports = privateRanges().map(([lo, hi]) => (lo === hi ? String(lo) : `${lo}:${hi}`));
     const rule = (tool, host, p) => `${tool} -w -C OUTPUT -d ${host} -p tcp --dport ${p} -j REJECT --reject-with tcp-reset 2>/dev/null || ${tool} -w -I OUTPUT -d ${host} -p tcp --dport ${p} -j REJECT --reject-with tcp-reset`;
     const cmd = [
       ...ports.map((p) => rule('iptables', '10.0.2.2', p)),
@@ -1325,7 +1326,7 @@ class DevicePool extends EventEmitter {
   // The accessibility helper (fast sign-in) installs and starts in the background; sign-ins type until it is ready.
   // Returns a promise that settles when the helper is up (or failed). `again`: replace a helper that is not running.
   startHelper(device, again = false) {
-    if (!a11y.available() || device.state === 'stopping') return null;
+    if (!a11y.available() || device.state === 'stopping' || device.noHelper) return null;
     if (device.a11y && !(again && !device.a11y.ready)) return device.a11yStart || null;
     if (device.a11y) device.a11y.stop();
     device.a11y = new a11y.A11y(device.serial);

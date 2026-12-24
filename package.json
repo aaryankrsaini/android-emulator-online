@@ -19,7 +19,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Aaryan-Saini/android-emulator-online.git"
+    "url": "https://github.com/aaryankrsaini/android-emulator-online.git"
   },
   "main": "server/index.js",
   "scripts": {

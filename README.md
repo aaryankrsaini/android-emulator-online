@@ -104,7 +104,7 @@ Trying an Android app is clumsy. You sideload an APK onto a phone you have to fi
 You need Node.js 18+ and hardware virtualization switched on. Nothing else: setup downloads the Android parts itself (no Android Studio needed). [Full requirements](#requirements).
 
 ```bash
-git clone https://github.com/Aaryan-Saini/android-emulator-online.git
+git clone https://github.com/aaryankrsaini/android-emulator-online.git
 cd android-emulator-online
 npm install       # installs packages and puts a shortcut on your desktop
 npm run live      # first time: downloads and builds the Standard and Light phones, then opens http://localhost:3000

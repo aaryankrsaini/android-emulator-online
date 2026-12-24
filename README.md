@@ -302,6 +302,12 @@ Not yet.
 - **The app says it is offline.** Phones go online through your computer's internet. Standard phones use mobile data and Light phones use Wi-Fi, and a phone that wakes from a freeze is only handed back once its internet works. If it persists, end the session and open the app again.
 - **`flutter run` says `JAVA_HOME is not set`.** Flutter needs a JDK to build Android apps. Install one (JDK 17 suits most projects) and point Flutter to it once: `flutter config --jdk-dir "<folder of the JDK>"`.
 - **A local server is missing from the Developer phone.** It has to listen on `localhost` (`127.0.0.1`, `::1`) or on all addresses, not only on your network address. A port an app on the phone already uses itself is left out too.
+- **Stuck on "Starting a fresh phone".** It normally takes 10 to 40 seconds. The page shows how long it has really taken and, when a start fails, why. If it never opens:
+  1. Close everything and start clean: `npm run live -- stop`, restart the computer, then `npm run live`.
+  2. Check virtualization. On Windows, `& "$env:LOCALAPPDATA\Android\Sdk\emulator\emulator.exe" -accel-check` in PowerShell must say it *is installed and usable*. If not, see [Requirements](#requirements).
+  3. Build the phones again: `npm run live -- stop`, then `npm run setup -- --force`. Your apps and accounts stay.
+
+  Everything the emulator printed is in `data/logs/phones/`, and the server's own log is `data/logs/server.log`.
 - **Phones are slow.** Check that virtualization is on, run one phone at a time (`MAX_DEVICES=1`), and close heavy programs. On Windows, run `scripts\defender-exclusions.ps1` once as administrator so Defender stops scanning every file the emulator touches.
 - **One app screen is black, the rest shows.** The app marks that screen as secure. The phones show such screens, but only with `vendor/scrcpy-server-v5.0.1-secure`; check that the file is there and that `SCRCPY_SERVER` is not set to another file.
 - **The phone screen stays black in another browser.** It is not on `https://` or `localhost`, so the browser will not decode video. Use the tunnel above.

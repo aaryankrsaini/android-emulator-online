@@ -135,7 +135,7 @@ function phoneOutput(device) {
 // The line that best says why a start failed.
 function failureReason(text) {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const hit = lines.find((l) => SNAPSHOT_BROKEN.test(l)) || [...lines].reverse().find((l) => /\b(fatal|panic|error|failed)\b/i.test(l) && !/vulkan|SharedLibrary|qemu\.conf|android_fopen/i.test(l));
+  const hit = lines.find((l) => SNAPSHOT_BROKEN.test(l)) || [...lines].reverse().find((l) => /\b(fatal|panic|error|failed)\b/i.test(l) && !/vulkan|SharedLibrary|qemu\.conf|android_fopen|\(Note:/i.test(l));
   return hit ? hit.replace(/^(ERROR|FATAL|WARNING|INFO|DEBUG|VERBOSE)\s*\|\s*/i, '').slice(0, 200) : '';
 }
 
@@ -145,6 +145,7 @@ class DevicePool extends EventEmitter {
     this.devices = [];
     this.waiters = [];
     this.failures = 0;
+    this.badStarts = new Map(); // profile -> { tries, reason }: starts that failed since one last worked
     this.pausedUntil = 0;
     this.closed = false;
     this.reserved = new Set(); // slots whose old emulator is still being closed: no new phone there yet
@@ -494,9 +495,17 @@ class DevicePool extends EventEmitter {
     return i < 0 ? 0 : i + 1;
   }
 
+  // What whoever waits for a phone of this profile can be told: since when it is starting, and how many starts failed
+  // just before and why. null when none is starting.
+  startInfo(avd) {
+    const device = this.devices.find((d) => d.state === 'booting' && d.avd === avd);
+    return device ? { since: device.startedAt, tries: 0, reason: '', ...this.badStarts.get(avd) } : null;
+  }
+
   acquire(session) {
     return new Promise((resolve, reject) => {
       if (this.closed) return reject(new Error('Server is shutting down')); // nobody would ever hand it a phone
+      this.pausedUntil = 0; // asked for by a person: tried now, also right after starts that failed
       const avd = cfg.avdFor(session.phone);
       this.setPreferredAvd(avd);
       this.waiters.push({ session, resolve, reject, avd });
@@ -1151,7 +1160,13 @@ class DevicePool extends EventEmitter {
           this.failWaiters(device.avd, `The ${this.kindOf(device.avd)} phone can't start on this PC right now (${err.reason || err.message}). Run "npm run setup -- --force" in the project folder, then open the app again.`);
         }
         this.failures++;
+        const reason = err.message.replace(/^timed out/, 'Android did not finish starting in time');
+        this.badStarts.set(device.avd, { tries: ((this.badStarts.get(device.avd) || {}).tries || 0) + 1, reason });
         if (this.failures >= 3) {
+          // Whoever waits gets the reason. It was tried over and over before, while the page kept saying "about
+          // fifteen seconds" (2026-12-24).
+          this.failWaiters(device.avd, `The phone did not start, 3 times in a row: ${reason}. What to do is in the README, under Troubleshooting: "Stuck on Starting a fresh phone".`);
+          this.badStarts.delete(device.avd);
           this.pausedUntil = Date.now() + 60000;
           this.failures = 0;
           log('pool', 'several boots failed in a row; pausing new boots for 60s. Did you run `npm run setup`?');
@@ -1265,6 +1280,7 @@ class DevicePool extends EventEmitter {
     device.state = 'ready';
     this.setPriority(device, 'PRIORITY_BELOW_NORMAL');
     this.failures = 0;
+    this.badStarts.delete(device.avd);
     const secs = (from, to = Date.now()) => ((to - from) / 1000).toFixed(1);
     // A slow start says which part was slow: launching the program, Android starting, or the setup after it.
     const parts = device.spawnedAt && device.bootedAt
@@ -1529,4 +1545,4 @@ class DevicePool extends EventEmitter {
   }
 }
 
-module.exports = { DevicePool, Device, ZRAM_SETUP_CMD, stripExtrasCmd, pushTestMedia };
+module.exports = { DevicePool, Device, failureReason, ZRAM_SETUP_CMD, stripExtrasCmd, pushTestMedia };

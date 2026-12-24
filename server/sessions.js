@@ -65,6 +65,8 @@ class Session {
       state: this.state,
       message: this.message,
       position: this.local ? 0 : this.position || 0, // no place in line on this PC: the only other phones are the owner's
+      // How long its phone has been starting (ms), and how many starts failed before this one and why.
+      starting: this.state === 'queued' && this.starting ? { elapsed: Date.now() - this.starting.since, tries: this.starting.tries, reason: this.starting.reason } : null,
       expiresAt: this.expiresAt,
       account: this.signedInAs || null,
       device: this.device ? { name: 'Pixel 7', android: '15' } : null,
@@ -108,9 +110,11 @@ class SessionManager {
           : full && s.local ? 'Not enough memory for another phone'
           : s.local ? 'Starting your other phone first'
           : 'Waiting for a free phone';
-        if (p !== s.position || message !== s.message) {
+        const starting = pool.startInfo(cfg.avdFor(s.phone));
+        if (p !== s.position || message !== s.message || JSON.stringify(starting) !== JSON.stringify(s.starting)) {
           s.position = p;
           s.message = message;
+          s.starting = starting;
           this.broadcast(s);
         }
       }

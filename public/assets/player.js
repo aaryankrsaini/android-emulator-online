@@ -448,6 +448,20 @@
   }, 'Stop');
 
   let status = {};
+  let startingAt = 0; // when the phone being waited for began to start, by this browser's clock
+  // How long it has really been starting, and why the last start failed if one did (a fixed "about fifteen seconds"
+  // stayed on the page for as long as a phone that never starts was tried).
+  function startNote() {
+    const s = status.starting;
+    const secs = s ? Math.max(0, Math.round((Date.now() - startingAt) / 1000)) : 0;
+    const time = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+    if (s && s.tries) return `The last start failed: ${s.reason}. This is try ${s.tries + 1} of 3, ${time} so far.`;
+    if (secs < 20) return 'This usually takes about fifteen seconds.';
+    if (secs < 90) return `Android is still starting, ${time} so far. A slower or busy computer can take a minute or two.`;
+    return `Android is still starting, ${time} so far, which is longer than usual. If it never opens, see “Stuck on Starting a fresh phone” in the README.`;
+  }
+  setInterval(() => state === 'queued' && status.starting && !document.hidden && render(), 1000);
+
   function render() {
     renderMeta();
     // No phone to end or set up when the app does not exist or this browser cannot show the stream.
@@ -463,7 +477,7 @@
         // "In line" only when someone else is really ahead (position 1 = first in the queue, 0 = not waiting yet).
         return overlay(
           status.message || (status.position > 0 ? 'Waiting for a free phone' : 'Getting your phone ready'),
-          status.message === 'Starting a fresh phone' ? 'This takes about fifteen seconds.'
+          status.message === 'Starting a fresh phone' ? startNote()
             : status.message === 'Preparing this kind of phone again' ? 'Its saved start-up state stopped working on this computer (for example after Windows changed how it runs virtual machines), so it is being set up again. About 4 minutes, once. Your app opens by itself after.'
             : status.message === 'Not enough memory for another phone' ? 'End a phone you are not using, or close another program. This one starts by itself as soon as it fits.'
             : status.message === 'Starting your other phone first' ? 'Phones start one at a time, so each one starts sooner. This one is next.'
@@ -929,6 +943,7 @@
           if (msg.close) leaveSession();
         }
         const was = state;
+        if (msg.starting) startingAt = Date.now() - msg.starting.elapsed;
         setState(msg.state, msg);
         if (inUse && msg.state !== was) inUse.refresh(); // the list's line for this phone (starting, running, ended)
         onPhoneStatus(msg);

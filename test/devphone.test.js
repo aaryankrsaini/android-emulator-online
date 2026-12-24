@@ -58,6 +58,7 @@ class Pool extends EventEmitter {
   knownAbis() { return null; }
   stats() { return { booting: 0, full: false }; }
   position() { return 0; }
+  startInfo() { return null; }
   canServe() { return true; }
   cancel() {}
   maintain() {}

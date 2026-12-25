@@ -279,6 +279,7 @@ class DevicePool extends EventEmitter {
       if (!d.paused) {
         const helper = this.startHelper(d); // a paused phone restarts its helper when it is woken
         this.isolate(d).catch(() => {});
+        this.noNotch(d);
         this.pushScrcpy(d);
         // A spare left awake (Light spares were never frozen before 2026-12-10) is frozen now, like a new spare.
         if (d.state === 'ready') this.freezeWhenSettled(d, helper);
@@ -899,6 +900,7 @@ class DevicePool extends EventEmitter {
     }
     if (device.state === 'stopping') return; // closed while waking: nothing more to set up
     await this.isolate(device); // phones frozen before this protection existed get it now
+    await this.noNotch(device);
     if (!device.a11y || !device.a11y.ready) this.startHelper(device, true); // its helper may have stopped while frozen
     await this.mobileDataOnly(device); // a phone frozen before this setting still has Wi-Fi, which is about to drop
     // A phone that lives on the shared Wi-Fi (no mobile data): its Wi-Fi drops ~10 s after a wake-up (measured), so
@@ -960,6 +962,15 @@ class DevicePool extends EventEmitter {
     const out = await shell(device.serial, cmd, { timeout: 20000 }).catch((e) => `failed: ${e.message.split('\n').pop()}`);
     device.isolated = /isolated_42/.test(out);
     if (!device.isolated) log('pool', `${device.serial}: could not block apps from this PC's private ports (${String(out).trim().split('\n').pop()})`);
+  }
+
+  // The Pixel 7 profile's camera notch is measured for its 1080-pixel screen; on these 464-pixel ones it lies outside
+  // the screen. Android ignored it until the screen went from Tablet back to Phone, then every app left an empty strip
+  // of 136 pixels at the top (2026-12-25). Without the notch there is nothing to leave free, also on a phone that
+  // already shows the strip.
+  async noNotch(device) {
+    if (device.notchOff) return;
+    device.notchOff = await shell(device.serial, 'cmd overlay disable com.android.internal.emulation.pixel_7', { timeout: 15000 }).then(() => true, () => false);
   }
 
   // One look: can the phone reach the internet right now?
@@ -1259,6 +1270,7 @@ class DevicePool extends EventEmitter {
         this.mobileDataOnly(device),
         this.stripExtras(device),
         this.isolate(device),
+        this.noNotch(device),
       ]);
     })().catch(() => {}).finally(() => (device.setupSecs = (Date.now() - setupStart) / 1000));
     if (device.state !== 'booting') return;

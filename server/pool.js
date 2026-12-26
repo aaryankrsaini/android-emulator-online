@@ -61,6 +61,19 @@ const ZRAM_SETUP_CMD = [
   'fi',
 ].join(' ');
 
+// See DevicePool.noNotch. The status bar only takes its new height if the notch is really gone by the time its own
+// setting changes: both at once left it tall in 2 of 4 tries. So one after the other, then a look at the real screen,
+// and again if it is still tall.
+const NOTCH_OFF = 'cmd overlay disable com.android.internal.emulation.pixel_7';
+const STATUS_BAR = 'com.android.systemui.emulation.pixel_7';
+const TALL = String.raw`insets=Rect\([0-9]+, 136|type=statusBars frame=\[0,0\]\[[0-9]+,136\]`;
+const STATUS_BAR_NORMAL = [
+  'i=0; while [ $i -lt 5 ]; do i=$((i+1))',
+  `[ $i -gt 1 ] && cmd overlay enable ${STATUS_BAR}`,
+  `sleep 1; cmd overlay disable ${STATUS_BAR}; sleep 1`,
+  `if [ "$(dumpsys window displays | grep -cE '${TALL}')" = 0 ]; then echo notch_off; break; fi; done`,
+].join('; ');
+
 function stripExtrasCmd({ killAll = false } = {}) {
   const disables = EXTRA_PACKAGES.map((p) => `pm disable-user --user 0 ${p} >/dev/null 2>&1`).join('; ');
   const tail = killAll ? '; am kill-all' : '';
@@ -966,11 +979,15 @@ class DevicePool extends EventEmitter {
 
   // The Pixel 7 profile's camera notch is measured for its 1080-pixel screen; on these 464-pixel ones it lies outside
   // the screen. Android ignored it until the screen went from Tablet back to Phone, then every app left an empty strip
-  // of 136 pixels at the top (2026-12-25). Without the notch there is nothing to leave free, also on a phone that
+  // of 136 pixels at the top (2026-12-25). A Standard phone's status bar has its own setting for the notch and was
+  // 136 pixels tall from the start (2026-12-26). Without both there is nothing to leave free, also on a phone that
   // already shows the strip.
   async noNotch(device) {
     if (device.notchOff) return;
-    device.notchOff = await shell(device.serial, 'cmd overlay disable com.android.internal.emulation.pixel_7', { timeout: 15000 }).then(() => true, () => false);
+    const light = this.isAtd(device.avd); // no status bar, only the notch
+    const out = await shell(device.serial, light ? `${NOTCH_OFF}; echo notch_off` : `${NOTCH_OFF}; ${STATUS_BAR_NORMAL}`, { timeout: 30000 }).catch(() => '');
+    device.notchOff = /notch_off/.test(out);
+    if (!device.notchOff) log('pool', `${device.serial}: apps may show an empty strip at the top (its notch could not be switched off)`);
   }
 
   // One look: can the phone reach the internet right now?
@@ -1557,4 +1574,4 @@ class DevicePool extends EventEmitter {
   }
 }
 
-module.exports = { DevicePool, Device, failureReason, ZRAM_SETUP_CMD, stripExtrasCmd, pushTestMedia };
+module.exports = { DevicePool, Device, failureReason, NOTCH_OFF, STATUS_BAR_NORMAL, ZRAM_SETUP_CMD, stripExtrasCmd, pushTestMedia };

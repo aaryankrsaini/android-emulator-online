@@ -307,10 +307,10 @@ Not yet.
   3. Build the phones again: `npm run live -- stop`, then `npm run setup -- --force`. Your apps and accounts stay.
 
   Everything the emulator printed is in `data/logs/phones/`, and the server's own log is `data/logs/server.log`.
-- **Phones are slow.** Check that virtualization is on, run one phone at a time (`MAX_DEVICES=1`), and close heavy programs. On Windows, run `scripts\defender-exclusions.ps1` once as administrator so Defender stops scanning every file the emulator touches.
+- **Phones are slow.** Check that virtualization is on, run one phone at a time (`MAX_DEVICES=1`), and close heavy programs. On Windows, run `powershell -ExecutionPolicy Bypass -File scripts\defender-exclusions.ps1` once in a terminal opened as administrator (Windows blocks running a `.ps1` file directly) so Defender stops scanning every file the emulator touches.
 - **One app screen is black, the rest shows.** The app marks that screen as secure. The phones show such screens, but only with `vendor/scrcpy-server-v5.0.1-secure`; check that the file is there and that `SCRCPY_SERVER` is not set to another file.
 - **The phone screen stays black in another browser.** It is not on `https://` or `localhost`, so the browser will not decode video. Use the tunnel above.
-- **A phone crashed.** The session moves to a fresh phone with the same app on its own, and the crash is written to `data/logs/crashes.log`. On Windows, `scripts\enable-crash-dumps.ps1` (as administrator, once) also records where it crashed.
+- **A phone crashed.** The session moves to a fresh phone with the same app on its own, and the crash is written to `data/logs/crashes.log`. On Windows, `powershell -ExecutionPolicy Bypass -File scripts\enable-crash-dumps.ps1` (as administrator, once) also records where it crashed.
 - **Setup fails to boot a phone.** Virtualization is usually off, or the Android 15 image is missing. `npm run setup -- --force` tries again from scratch.
 - **"Preparing this kind of phone again".** Phones start from a saved start-up state, and it only runs under the virtual machine driver it was made with. After Windows switches between its own hypervisor and Google's AEHD driver (or that state goes missing), every start would fail, so the server notices and makes it again by itself: about 4 minutes, once, and the waiting app then opens. This also carries on across a server restart. Why a phone failed to start is in `data/logs/server.log`, and everything the emulator printed in `data/logs/phones/`.
 

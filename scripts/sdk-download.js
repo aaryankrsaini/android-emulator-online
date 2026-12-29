@@ -34,11 +34,11 @@ function sdkDir() {
 }
 
 const hasAapt2 = (sdk) => has(sdk, 'build-tools') && fs.readdirSync(path.join(sdk, 'build-tools')).some((v) => has(sdk, 'build-tools', v, exe('aapt2')));
-// Any image setup can build the Standard phone from (as setup's pickSystemImage: Android 11+, Google APIs or plain).
+// The image the Standard phone is built from: Android 15 with Google APIs, the one missing() downloads. Any Android 11+
+// image used to count, so an Android Studio Play Store image (no adb root: no saved sign-ins, no memory compression,
+// no ARM translation for the Light phone) or another Android version was used instead without a word.
 function hasStandardImage(sdk) {
-  const root = path.join(sdk, 'system-images');
-  if (!fs.existsSync(root)) return false;
-  return fs.readdirSync(root).some((api) => Number((api.match(/android-(\d+)/) || [])[1]) >= 30 && ['google_apis', 'google_apis_playstore', 'default'].some((tag) => has(root, api, tag, ABI, 'system.img')));
+  return has(sdk, 'system-images', API, 'google_apis', ABI, 'system.img');
 }
 // The Light phone's image, or the one setup already made from it with ARM translation (scripts/light-arm.js).
 const hasLightImage = (sdk) => has(sdk, 'system-images', API, 'google_atd', ABI, 'system.img') || has(sdk, 'system-images', API, 'google_atd_arm', ABI, 'handset-arm.json');

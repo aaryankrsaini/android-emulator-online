@@ -87,6 +87,7 @@ class PortMirror {
 
   async tick() {
     const listening = parseListeners(await this.list()).filter((l) => this.allow(l.port));
+    if (!this.phones.size) return; // the last Developer phone closed while this looked: make no relays for nobody
     for (const [port, relay] of this.relays) {
       if (listening.some((l) => l.port === port && !l.v4)) continue;
       relay.server.close();
@@ -117,7 +118,10 @@ class PortMirror {
         await this.reverse(serial, `forward:norebind:tcp:${port};tcp:${target}`);
         phone.ours.add(port);
       } catch (e) {
-        phone.refused.add(port); // an app on the phone uses this port itself
+        // Only a real refusal (an app on the phone uses this port itself) is remembered. adb not answering in time
+        // used to count too, and the port was then never offered again while the PC's server kept running.
+        if (!e.refused) continue;
+        phone.refused.add(port);
         log('ports', `${serial}: localhost:${port} is not available there (${e.message})`);
       }
     }
@@ -141,6 +145,10 @@ class PortMirror {
     const at = await freePort();
     await new Promise((resolve, reject) => server.once('error', reject).listen(at, '127.0.0.1', resolve));
     server.on('error', () => {});
+    if (!this.phones.size || this.relays.has(port)) {
+      server.close(); // stopped, or another look made one, while this one was starting
+      return this.relays.has(port) ? this.relays.get(port).port : at;
+    }
     server.unref();
     this.relays.set(port, { server, port: at });
     return at;

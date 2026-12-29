@@ -140,27 +140,22 @@ Each person who clones this runs their own copy. Uploaded apps, saved accounts a
 
 ### Update to the latest version
 
-Already have it? Open a terminal in the project folder and run:
+**Click Update.** When a new version is out, an **Update** button appears at the top of the home page. One click downloads it, restarts the site and reloads the page.
+
+Or run one command in the project folder:
 
 ```bash
-npm run live -- stop      # stops the site and every phone (save your work on them first)
-git pull                  # gets the new version
-npm install               # updates the packages, if they changed
-npm run live              # starts it again
+npm run update
 ```
 
-Your uploaded apps, saved accounts and settings stay: they live in `data/`, which an update never touches. The phones don't have to be downloaded again.
+Both work whether you used `git clone` or downloaded the ZIP. Your uploaded apps, saved accounts and settings stay, and the phones don't have to be downloaded again. Open phones are closed, so save your work on them first.
 
-- **You downloaded the ZIP instead of using `git clone`?** Connect the folder to GitHub once, in place of `git pull` above. From then on `git pull` works. This replaces any edits you made to the project's own files; `data/` stays.
+**Installed it before the Update button existed?** Do this once, and it's one click from then on:
 
-  ```bash
-  git init -b main
-  git remote add origin https://github.com/aaryankrsaini/android-emulator-online.git
-  git fetch origin
-  git checkout -f -B main origin/main
-  ```
+- **You used `git clone`:** run `git pull`, then `npm run update`, in the project folder.
+- **You downloaded the ZIP:** run `npm run live -- stop` in the project folder, download the [new ZIP](https://github.com/aaryankrsaini/android-emulator-online/archive/refs/heads/main.zip), unpack it over the old folder (replace the files when asked), then run `npm install` and `npm run live`.
 
-- **`git pull` says your local changes would be overwritten?** Run `git stash`, then `git pull` again. `git stash pop` brings your own edits back afterwards.
+**Changed the project's own files?** In a git clone, your edits are put back on top of the new version; if they clash with it, they are set aside and `git stash pop` brings them back. In a ZIP copy, the files an update replaces are kept in `data/update-backup/` until the next update.
 
 ## Requirements
 
@@ -347,6 +342,7 @@ Put them in `data/settings.json` (it stays on your computer), for example `{ "MA
 | `GUEST_ANGLE` | `true` | Apps draw through ANGLE inside the phone |
 | `PHONE_WIFI` | `false` | Standard phones go online over mobile data, which stays connected after a phone wakes up |
 | `KEEP_PHONES_ON_RESTART` | `true` | Phones and sessions survive a server restart |
+| `CHECK_UPDATES` | `true` | Ask GitHub whether a new version is out, to show the Update button |
 | `TRUST_PROXY` | unset | Set when behind a reverse proxy |
 | `ANDROID_HOME` | auto | Android SDK location |
 
@@ -378,10 +374,11 @@ server/scrcpy.js     video stream and touch/keyboard input
 server/apk.js        reads app name, icon and package from uploads
 server/store.js      uploaded apps and their test accounts (data/apps/)
 server/crashinfo.js  explains phone crashes
+server/version.js    which version this is, and whether a newer one is out
 public/              home page (index.html), phone page (app.html), two phones (duo.html)
 public/assets/       styles, scripts and self-hosted fonts
 test/                automated tests (npm test)
-scripts/             setup, live/stop, desktop shortcut, ARM translation for the Light phone
+scripts/             setup, live/stop, update, desktop shortcut, ARM translation for the Light phone
 vendor/              scrcpy-server (plus the secure-screen build and its patch), accessibility helper, test photos
 ```
 

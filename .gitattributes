@@ -3,3 +3,5 @@
 # The scrcpy-server builds are zip files; the patch must keep Unix line endings to apply.
 vendor/scrcpy-server-v5.0.1-secure binary
 *.patch text eol=lf
+# GitHub writes the commit into this file in ZIP downloads, so they can tell which version they are.
+.version export-subst

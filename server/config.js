@@ -179,4 +179,7 @@ module.exports = {
 
   // Keep phones and sessions running across server restarts (people reconnect instead of losing their session).
   KEEP_PHONES_ON_RESTART: bool('KEEP_PHONES_ON_RESTART', true),
+
+  // Ask GitHub now and then (while the home page is open on this PC) whether a newer version is out.
+  CHECK_UPDATES: bool('CHECK_UPDATES', true),
 };

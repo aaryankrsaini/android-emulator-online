@@ -182,6 +182,69 @@
     renderNote();
   }
 
+  // ---------- update ----------
+  const updateBtn = $('updateBtn');
+  let armed = 0;
+  function updateIdle() {
+    clearTimeout(armed);
+    armed = 0;
+    updateBtn.disabled = false;
+    updateBtn.textContent = 'Update';
+  }
+  // The site restarts on the way, so requests fail for a while: keep asking until it says how it went.
+  async function followUpdate() {
+    updateBtn.hidden = false;
+    updateBtn.disabled = true;
+    updateBtn.textContent = 'Updating…';
+    for (let heard = Date.now(); Date.now() - heard < 180000; ) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const u = await fetch('/api/update').then((r) => (r.ok ? r.json() : null)).catch(() => null);
+      if (!u) continue;
+      heard = Date.now();
+      if (u.state === 'running') continue;
+      if (u.state === 'done') {
+        sessionStorage.setItem('handset.updated', '1');
+        return location.reload();
+      }
+      updateIdle();
+      return Handset.toast(`The update did not finish. ${u.message || ''}`, 15000);
+    }
+    updateIdle();
+    Handset.toast('It has not come back yet. Open Android Emulator Online from your desktop to start it.', 15000);
+  }
+  updateBtn.addEventListener('click', async () => {
+    if (busy) return Handset.toast('Wait for the upload to finish first.');
+    // Updating closes every phone: ask for a second click when someone may be using one.
+    if (!armed) {
+      await renderPool();
+      const n = poolStats ? poolStats.busy : 0;
+      if (n) {
+        updateBtn.textContent = `Close ${n} phone${n === 1 ? '' : 's'} and update?`;
+        armed = setTimeout(updateIdle, 5000);
+        return;
+      }
+    }
+    clearTimeout(armed);
+    updateBtn.disabled = true;
+    try {
+      await api('/api/update', { method: 'POST' });
+      followUpdate();
+    } catch (e) {
+      updateIdle();
+      Handset.toast(e.message);
+    }
+  });
+  if (sessionStorage.getItem('handset.updated')) {
+    sessionStorage.removeItem('handset.updated');
+    Handset.toast('Updated to the latest version.');
+  }
+  if (!$('devWay').hidden) {
+    api('/api/update').then((u) => {
+      if (u.state === 'running') followUpdate();
+      else updateBtn.hidden = !u.available;
+    }).catch(() => {});
+  }
+
   renderLibrary();
   renderPool();
   setInterval(() => document.hidden || renderPool(), 10000);

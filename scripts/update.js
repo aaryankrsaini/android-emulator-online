@@ -36,11 +36,18 @@ async function runningVersion() {
 
 // Your own edits to the project's files are set aside and put back on top of the new version.
 async function updateClone() {
+  // No commits of its own: this copy's commit was once the published one. (When the history on GitHub is rewritten,
+  // such a copy can't be merged with it, but can simply move to the new version.)
+  const head = await git(ROOT, ['rev-parse', 'HEAD']);
+  const unchanged = (await git(ROOT, ['merge-base', '--fork-point', '@{u}', 'HEAD']).catch(() => '')) === head;
+  // A "git pull" that stopped halfway on a conflict blocks everything else: undo it first.
+  if (unchanged && (await git(ROOT, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']).catch(() => ''))) await git(ROOT, ['merge', '--abort']);
   const edited = Boolean(await git(ROOT, ['status', '--porcelain', '--untracked-files=no']));
   if (edited) await git(ROOT, ['stash', 'push', '-m', 'before npm run update']);
   let failure = null;
   try {
-    await git(ROOT, ['merge', '--ff-only', '@{u}']);
+    // --keep refuses, like a merge, to write over files of yours that git does not know.
+    await git(ROOT, unchanged ? ['reset', '--keep', '@{u}'] : ['merge', '--ff-only', '@{u}']);
   } catch (e) {
     failure = e;
   }

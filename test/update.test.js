@@ -43,6 +43,7 @@ const plain = clone('plain');
 const edited = clone('edited');
 const clash = clone('clash');
 const diverged = clone('diverged');
+const stuck = clone('stuck');
 put(origin, 'a.txt', 'two\n\n\n\n\nend\n');
 git(origin, 'commit', '-qam', 'two');
 
@@ -79,6 +80,22 @@ test('a copy that cannot be updated says so, and nothing is stopped', () => {
   assert.equal(r.state.state, 'failed');
   assert.equal(r.live, '');
   assert.equal(read(diverged, 'a.txt'), 'mine\n');
+});
+
+// Last of the clone tests: it rewrites the published history.
+test('after the published history was rewritten, a copy stuck in a failed "git pull" still updates', () => {
+  git(stuck, 'pull', '-q', '--ff-only');
+  git(origin, 'reset', '-q', '--hard', 'HEAD~1');
+  put(origin, 'a.txt', 'three\n\n\n\n\nend\n');
+  git(origin, 'commit', '-qam', 'three');
+  put(stuck, 'data/apps.txt', 'kept');
+  assert.throws(() => git(stuck, 'pull', '--no-rebase'));
+  assert.match(read(stuck, 'a.txt'), /<<<<<<</);
+  const r = update(stuck);
+  assert.equal(r.state.state, 'done', r.stdout + r.stderr);
+  assert.equal(read(stuck, 'a.txt'), 'three\n\n\n\n\nend\n');
+  assert.equal(read(stuck, 'data/apps.txt'), 'kept');
+  assert.equal(git(stuck, 'rev-parse', 'HEAD'), git(origin, 'rev-parse', 'HEAD'));
 });
 
 test('a ZIP copy: replaced files are backed up, data is left alone, an unmarked copy is never updated', async () => {

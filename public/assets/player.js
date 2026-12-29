@@ -432,11 +432,12 @@
   }
 
   let ovIconFor = null;
-  function overlay(title, sub, { busy = true, actions = [], showIcon = true, watch = false } = {}) {
+  function overlay(title, sub, { busy = true, actions = [], showIcon = true, watch = false, pass = false } = {}) {
     const ov = $('overlay');
     ov.classList.remove('gone');
     ov.classList.toggle('static', !busy);
     ov.classList.toggle('watch', watch);
+    ov.classList.toggle('pass', pass); // taps go through to the phone around the note
     $('ovTitle').textContent = title;
     $('ovSub').textContent = sub || '';
     $('ovSub').hidden = !sub;
@@ -512,6 +513,11 @@
         if (login && login.state === 'working') {
           const s = ((Date.now() - (login.startedAt || Date.now())) / 1000).toFixed(1);
           return overlay(`Signing in as ${login.label}`, `${login.step || 'Starting'}, ${s} s`, { watch: true, actions: [stopLoginBtn] });
+        }
+        // Paused for the person (a one-time code, a CAPTCHA): the phone takes their taps and typing, and a small note
+        // says what to do; the sign-in carries on by itself once they are past that screen.
+        if (login && login.state === 'waiting') {
+          return overlay(`Your turn on the phone`, login.message || '', { busy: false, watch: true, pass: true, showIcon: false, actions: [stopLoginBtn] });
         }
         if (login && login.state === 'failed') {
           return overlay(`Couldn’t sign in as ${login.label}`, login.message, {
@@ -1476,7 +1482,7 @@
   }
 
   function accountRow(a) {
-    const busy = Boolean(login && login.state === 'working');
+    const busy = Boolean(login && (login.state === 'working' || login.state === 'waiting'));
     const isBusy = busy && login.id === a.id;
     const isCurrent = !busy && currentAccount === a.id;
     const stateEl = el('span', { class: 'acct-state' });

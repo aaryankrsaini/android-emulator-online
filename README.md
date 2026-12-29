@@ -187,6 +187,10 @@ Measured on an Intel i5-9500 (6 cores) with 32 GB of RAM, no GPU acceleration, o
 
 Two phones busy at the same time on 6 cores roughly triples frame times. By default you can open as many phones as memory holds; for the smoothest single phone, set `MAX_DEVICES=1`.
 
+### On a low-end PC
+
+A computer with 4 processor threads or fewer, or less than 10 GB of memory, gets lighter settings on its own: video up to 720 px at 30 frames a second and 4 Mbit/s (about a quarter of the pixels a second for the phone to encode and the browser to decode), spares only of the kind used last with only the most recently used app installed in advance, and a phone in a background tab frozen after 20 seconds. The server log says so when it starts. `LOW_END_PC=0` turns this off, `LOW_END_PC=1` turns it on anywhere, and any setting below still wins when you set it yourself. On such a PC, `MAX_DEVICES=1` also keeps a second phone from slowing the first.
+
 ## How it works
 
 ```mermaid
@@ -320,22 +324,24 @@ Put them in `data/settings.json` (it stays on your computer), for example `{ "MA
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `LOW_END_PC` | detected | `1` or `0` turns the lighter low-end settings on or off (see Performance). Detected: 4 processor threads or fewer, or less than 10 GB of memory |
 | `PORT` | `3000` | Web address port. If another program already uses it, the desktop shortcut and `npm run live` start on the next free port and open that instead |
 | `HOST` | `127.0.0.1` | Who can open it: only this computer. `0.0.0.0` opens it to your network (anyone on the same Wi-Fi) |
 | `MAX_DEVICES` | `0` | Phones that may run at once. `0` = as many as memory allows |
 | `MEMORY_RESERVE_MB` | an eighth of memory, at most `2048` | Memory left free for Windows and other programs when `MAX_DEVICES` is `0` (the first phone may always start) |
 | `WARM_DEVICES` | `1` | Spare phones kept ready of the kind used last (frozen while they wait, see `FREEZE_SPARE`) |
-| `SPARE_EVERY_KIND` | `true` | Also keep one frozen spare of every other kind, so switching between Standard and Light doesn't start a phone from scratch |
-| `PREINSTALL_APPS` | `3` | Most recently used apps each spare installs before it is frozen. `0` = off |
+| `SPARE_EVERY_KIND` | `true` (`false` on a low-end PC) | Also keep one frozen spare of every other kind, so switching between Standard and Light doesn't start a phone from scratch |
+| `PREINSTALL_APPS` | `3` (`1` on a low-end PC) | Most recently used apps each spare installs before it is frozen. `0` = off |
 | `DEFAULT_PHONE` | `standard` (`light` under 12 GB) | Kind of phone you get unless you choose |
 | `SESSION_MINUTES` | `0` | Maximum session length. `0` means no limit |
 | `IDLE_SECONDS` | `120` | Shut a phone down this long after its tab closes |
-| `PAUSE_HIDDEN_SECONDS` | `60` | A phone whose tab is in the background keeps running this long, then its video stops and it is frozen (a Developer phone is not frozen) |
+| `PAUSE_HIDDEN_SECONDS` | `60` (`20` on a low-end PC) | A phone whose tab is in the background keeps running this long, then its video stops and it is frozen (a Developer phone is not frozen) |
 | `DEV_IDLE_MINUTES` | `120` | A Developer phone keeps running this long after its tab closes. `0` = until you end it |
 | `MAX_SESSIONS_PER_IP` | `2` | Phones per visitor through a shared address (no limit on the computer it runs on) |
 | `MAX_UPLOAD_MB` | `1024` | Largest upload |
-| `VIDEO_MAX_SIZE` / `VIDEO_MIN_SIZE` | `1024` / `640` | Stream size limits (long edge, px). `720` is smoother on slower machines |
-| `VIDEO_BITRATE` | `8000000` | Video bitrate |
+| `VIDEO_MAX_SIZE` / `VIDEO_MIN_SIZE` | `1024` / `640` (`720` / `480` on a low-end PC) | Stream size limits (long edge, px). The smallest is never above the largest |
+| `VIDEO_MAX_FPS` | `60` (`30` on a low-end PC) | Most frames a second the phone sends |
+| `VIDEO_BITRATE` | `8000000` (`4000000` on a low-end PC) | Video bitrate |
 | `GRANT_PERMISSIONS` | `false` | Grant every permission at install, skipping permission prompts |
 | `FAST_FILL` | `true` | Fill sign-in fields instantly, falling back to typing |
 | `LOCAL_ADMIN` | `true` | Anyone on the computer this runs on can manage every app's accounts |

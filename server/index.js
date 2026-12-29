@@ -33,7 +33,8 @@ const TYPES = {
 const FONT = path.join(cfg.ROOT, 'node_modules', '@fontsource-variable', 'geist', 'files', 'geist-latin-wght-normal.woff2');
 
 function clientIp(req) {
-  if (process.env.TRUST_PROXY && req.headers['x-forwarded-for']) return req.headers['x-forwarded-for'].split(',')[0].trim();
+  // The last address in X-Forwarded-For is the one the reverse proxy added; the first can be anything a visitor sent.
+  if (cfg.TRUST_PROXY && req.headers['x-forwarded-for']) return req.headers['x-forwarded-for'].split(',').pop().trim();
   return req.socket.remoteAddress;
 }
 

@@ -81,7 +81,9 @@ const DEFAULT_PHONE = PHONES[DEFAULT_KIND] ? DEFAULT_KIND : Object.keys(PHONES)[
 //   spares: only of the kind used last, with only the most recently used app installed in advance (installing an
 //   80 MB app took 13-16 s of CPU even on a 6-core PC);
 //   a phone whose tab is in the background is paused after 20 s instead of 60 s.
-const LOW_END_AUTO = os.cpus().length <= 4 || os.totalmem() < 10 * 1024 ** 3;
+// Processor threads. os.cpus() is empty on some Linux and ARM systems; that is not a 1-thread PC.
+const THREADS = (os.availableParallelism && os.availableParallelism()) || os.cpus().length || 4;
+const LOW_END_AUTO = THREADS <= 4 || os.totalmem() < 10 * 1024 ** 3;
 const LOW_END = env('LOW_END_PC', '') === '' ? LOW_END_AUTO : bool('LOW_END_PC', false);
 const lowEnd = (normal, low) => (LOW_END ? low : normal);
 
@@ -108,6 +110,7 @@ module.exports = {
 
   // true on a low-end PC (see LOW_END_AUTO above): lighter defaults for video and spare phones.
   LOW_END,
+  THREADS,
 
   PORT: num('PORT', 3000),
   // Only this PC can open it (127.0.0.1). It used to listen on every network the PC is on, so anyone on the same
@@ -179,6 +182,9 @@ module.exports = {
   // put its tab to sleep). 0 = until it is ended.
   DEV_IDLE_MINUTES: num('DEV_IDLE_MINUTES', 120),
   MAX_SESSIONS_PER_IP: num('MAX_SESSIONS_PER_IP', 2),
+  // Behind a reverse proxy: visitors are told apart by the address it adds. Read like every setting (it was only read
+  // from the environment, so data/settings.json could not set it).
+  TRUST_PROXY: bool('TRUST_PROXY', false),
   MAX_UPLOAD_MB: num('MAX_UPLOAD_MB', 1024),
 
   // Video stream. Each browser asks for the size it actually displays; these are the bounds (long edge, px).

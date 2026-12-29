@@ -198,6 +198,7 @@ const ABI_SPLIT = /(?:^|[._-])(arm64_v8a|armeabi_v7a|armeabi|x86_64|x86|mips64|m
 async function unpackBundle(bundle, dir) {
   const zip = await Zip.open(bundle);
   const names = [];
+  const obbs = [];
   try {
     const apks = [...zip.entries.keys()].filter((n) => n.toLowerCase().endsWith('.apk') && !n.startsWith('standalones/') && !n.endsWith('/'));
     if (!apks.length) throw new Error('No APK files were found inside this bundle.');
@@ -212,12 +213,25 @@ async function unpackBundle(bundle, dir) {
       await zip.extract(entry, path.join(dir, name), budget);
       budget -= (await fs.promises.stat(path.join(dir, name))).size;
     }
+    // Expansion files (OBB) that .xapk games and big apps ship next to the APK, for Android/obb/<package>/ on the
+    // phone. They used to be left out without a word: the app installed, then failed to start or asked to download.
+    for (const entry of zip.entries.keys()) {
+      const m = /^Android\/obb\/([\w.]+)\/([\w.-]+\.obb)$/i.exec(entry);
+      if (!m) continue;
+      const name = `obb-${m[2]}`;
+      if (names.includes(name)) continue;
+      names.push(name);
+      obbs.push({ file: name, name: m[2], package: m[1] });
+      await zip.extract(entry, path.join(dir, name), budget);
+      budget -= (await fs.promises.stat(path.join(dir, name))).size;
+    }
   } finally {
     await zip.close();
   }
 
   const parts = [];
   for (const name of names) {
+    if (obbs.some((o) => o.file === name)) continue;
     const info = await badging(path.join(dir, name)).catch(() => null);
     if (info) parts.push({ name, info });
   }
@@ -235,8 +249,9 @@ async function unpackBundle(bundle, dir) {
     if (abi && abi !== keepAbi) continue;
     files.push(p.name);
   }
-  for (const name of names) if (!files.includes(name)) await fs.promises.unlink(path.join(dir, name)).catch(() => {});
-  return { base: base.name, info: base.info, files };
+  const keepObbs = obbs.filter((o) => o.package === base.info.package);
+  for (const name of names) if (!files.includes(name) && !keepObbs.some((o) => o.file === name)) await fs.promises.unlink(path.join(dir, name)).catch(() => {});
+  return { base: base.name, info: base.info, files, obbs: keepObbs.map(({ file, name }) => ({ file, name })) };
 }
 
 // ---------- native code ----------

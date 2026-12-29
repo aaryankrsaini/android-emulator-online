@@ -247,5 +247,10 @@
 
   renderLibrary();
   renderPool();
-  setInterval(() => document.hidden || renderPool(), 10000);
+  // One look at a time (each waits up to 90 s while the server is starting).
+  let poolLook = null;
+  setInterval(() => {
+    if (document.hidden || poolLook) return;
+    poolLook = renderPool().finally(() => (poolLook = null));
+  }, 10000);
 })();

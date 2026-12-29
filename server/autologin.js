@@ -82,9 +82,14 @@ const BROWSERS = /^(com\.android\.chrome|com\.chrome\.(beta|dev|canary)|org\.chr
 const cleanText = (s) => String(s || '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 const digitsOnly = (s) => String(s || '').replace(/\D+/g, '');
 
+// One pattern per attribute name, made once: building them anew for every attribute of every node cost about a
+// quarter of each screen read, which runs up to 10 times a second while signing in.
+const ATTR_RE = new Map();
+const attrRe = (a) => ATTR_RE.get(a) || (ATTR_RE.set(a, new RegExp(`\\s${a}="([^"]*)"`)), ATTR_RE.get(a));
+
 function parseNodes(xml) {
   const attr = (n, a) => {
-    const m = n.match(new RegExp(`\\s${a}="([^"]*)"`));
+    const m = n.match(attrRe(a));
     // One pass, so "&amp;quot;" stays "&quot;" and numeric entities (line breaks, apostrophes) are read too.
     return m
       ? m[1].replace(/&(#x[0-9a-f]+|#\d+|amp|quot|apos|lt|gt);/gi, (all, e) => {
@@ -150,6 +155,7 @@ function parseNodes(xml) {
       scrollable: attr(raw, 'scrollable') === 'true',
       enabled: attr(raw, 'enabled') !== 'false',
       password: attr(raw, 'password') === 'true',
+      focused: attr(raw, 'focused') === 'true',
       nativeEditable,
       editable: nativeEditable,
       customInput: false,
@@ -316,8 +322,11 @@ async function keyboardShown(serial) {
 const permCache = new Map();
 // Grants every runtime permission the app requests and exempts it from battery optimisation (one shell call
 // after the first time), so no permission pop-ups slow the sign-in down.
-async function grantEverything(serial, pkg) {
-  let perms = permCache.get(pkg);
+// `upload`: the uploaded app's id. A new upload of the same app can ask for more permissions, so the list is kept per
+// upload, not per package name (it used to be kept until the server restarted).
+async function grantEverything(serial, pkg, upload = '') {
+  const key = `${pkg}|${upload}`;
+  let perms = permCache.get(key);
   if (!perms) {
     const dump = await shell(serial, `dumpsys package ${shellQuote(pkg)}`, { timeout: 20000 }).catch(() => '');
     perms = new Set();
@@ -336,7 +345,7 @@ async function grantEverything(serial, pkg) {
     perms = [...perms].filter((p) => /^[\w.]+$/.test(p));
     // Remember the list only when the phone really answered with this app's details. A failed or timed-out read
     // gives an empty list; keeping that would mean this app's permissions are never granted until a restart.
-    if (/Package \[|Packages:/.test(dump)) permCache.set(pkg, perms);
+    if (/Package \[|Packages:/.test(dump)) permCache.set(key, perms);
   }
   return [...perms.map((p) => `pm grant ${pkg} ${p} 2>/dev/null`), `dumpsys deviceidle whitelist +${pkg} >/dev/null 2>&1`].join('; ');
 }
@@ -1177,6 +1186,9 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       // A code screen with boxes the app draws itself: the person types the code (not "signed in").
       const ask = askedFor(ui, []);
       if (ask) return handOver(ask, ui);
+      // An error pop-up ("Invalid email or password", OK) also has no text boxes: it is not a signed-in app.
+      const said = newError(ui);
+      if (said) return { ok: false, message: `Still on the sign-in screen. The app says: “${said.label}”` };
       // Make sure the form is really gone, not just behind a loading screen. A screen with real content counts at
       // once; a sparse one (maybe a loader) must stay for three quick looks (~1 s) with the fast reader.
       if (++st.clearReads >= (io.a11y ? 3 : 2) || ui.nodes.filter((n) => n.label).length >= 4) return { ok: true, message: '' };

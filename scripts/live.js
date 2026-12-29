@@ -102,6 +102,10 @@ async function pickPort() {
 
 // Is this project's server process running (even if it is too busy to answer right now)? Then it must not be started
 // a second time: a second copy on another port would take over the phones and stop the running ones.
+// pgrep and pkill read their pattern as a regular expression: a folder like "emulator (1)" matched nothing, so
+// stop said the server was not running and left it on.
+const rx = (p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 function serverProcessRunning() {
   const target = path.join(ROOT, 'server', 'index.js').toLowerCase();
   try {
@@ -109,7 +113,7 @@ function serverProcessRunning() {
       const ps = `@(Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($env:AEO_TARGET) }).Count`;
       return Number(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', timeout: 20000, env: { ...process.env, AEO_TARGET: target } }).trim()) > 0;
     }
-    execFileSync('pgrep', ['-f', path.join(ROOT, 'server', 'index.js')], { stdio: 'ignore' });
+    execFileSync('pgrep', ['-f', rx(path.join(ROOT, 'server', 'index.js'))], { stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -228,10 +232,10 @@ if ($s.CommandLine -and $s.CommandLine.ToLower().Contains($env:AEO_TARGET)) {
     return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', env: { ...process.env, AEO_TARGET: target } }).trim();
   }
   try {
-    execFileSync('pkill', ['-f', path.join(ROOT, 'scripts', 'run.js')]);
+    execFileSync('pkill', ['-f', rx(path.join(ROOT, 'scripts', 'run.js'))]);
   } catch {}
   try {
-    execFileSync('pkill', ['-f', path.join(ROOT, 'server', 'index.js')]);
+    execFileSync('pkill', ['-f', rx(path.join(ROOT, 'server', 'index.js'))]);
     return 'stopped';
   } catch {
     return 'none';

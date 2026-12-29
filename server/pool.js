@@ -9,7 +9,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const cfg = require('./config');
-const { adb, shell, execOut, devices: adbDevices } = require('./adb');
+const { adb, shell, quickShell, devices: adbDevices } = require('./adb');
 const { run, sleep, log, readJson, writeFileSafe } = require('./util');
 const { privateRanges } = require('./devports');
 const a11y = require('./a11y');
@@ -20,7 +20,7 @@ const REGISTRY = path.join(cfg.DATA, 'devices.json');
 const PREFERRED_FILE = path.join(cfg.DATA, 'preferred-phone.json');
 const ABIS_FILE = path.join(cfg.DATA, 'phone-abis.json');
 const MB = 1024 * 1024;
-const MAX_CONCURRENT_BOOTS = os.cpus().length >= 12 ? 2 : 1;
+const MAX_CONCURRENT_BOOTS = cfg.THREADS >= 12 ? 2 : 1;
 // Android's own connectivity check (a 204, a few bytes): proves DNS and the connection out both work.
 const INTERNET_PROBE = `printf 'GET /generate_204 HTTP/1.0\\r\\nHost: connectivitycheck.gstatic.com\\r\\n\\r\\n' | timeout 2 nc connectivitycheck.gstatic.com 80 2>/dev/null | head -1`;
 // crashes.log: every phone crash with what is known about it.
@@ -133,14 +133,23 @@ const hasSnapshot = (avd) => fs.existsSync(path.join(AVD_HOME, `${avd}.avd`, 'sn
 // only runs under the driver it was made with, so after a switch it is made again as soon as the server starts.
 const DRIVER_FILE = (avd) => path.join(AVD_HOME, `${avd}.avd`, 'handset-driver.txt');
 const driverName = (accelCheck) => ((String(accelCheck).match(/^\s*([A-Za-z]+)\s*(?:\([^)]*\))?\s*is installed and usable/m) || [])[1] || '').toUpperCase();
+// Only the last 64 KB is read: during a start it is looked at every 2 s, and reading the whole log each time (it
+// grows to megabytes on a struggling start) was wasted disk work on a slow PC.
 function phoneOutput(device) {
   return (device.logFiles || [])
     .map((f) => {
+      let fd = null;
       try {
-        const b = fs.readFileSync(f);
-        return b.subarray(Math.max(0, b.length - 65536)).toString('utf8');
+        fd = fs.openSync(f, 'r');
+        const size = fs.fstatSync(fd).size;
+        const len = Math.min(size, 65536);
+        const b = Buffer.alloc(len);
+        fs.readSync(fd, b, 0, len, size - len);
+        return b.toString('utf8');
       } catch {
         return '';
+      } finally {
+        if (fd !== null) fs.closeSync(fd);
       }
     })
     .join('\n');
@@ -369,10 +378,7 @@ class DevicePool extends EventEmitter {
       if (d.state !== 'busy' || d.paused || !online.has(d.serial) || now - (d.androidAt || 0) < 30000) continue;
       d.androidAt = now;
       // Through the adb server already running (execOut), not by starting adb.exe for every phone every half-minute.
-      const out = await execOut(d.serial, 'echo "s=$(pidof system_server) b=$(getprop sys.boot_completed)"', 8000).then(
-        (b) => b.toString(),
-        () => shell(d.serial, 'echo "s=$(pidof system_server) b=$(getprop sys.boot_completed)"', { timeout: 8000 }).catch(() => null),
-      );
+      const out = await quickShell(d.serial, 'echo "s=$(pidof system_server) b=$(getprop sys.boot_completed)"', 8000).catch(() => null);
       if (out === null || !this.devices.includes(d) || d.state !== 'busy') continue; // slow adb: the watcher handles a phone that is really gone
       const pid = (out.match(/s=(\d+)/) || [])[1];
       const ok = Boolean(pid) && /b=1\b/.test(out);
@@ -402,8 +408,13 @@ class DevicePool extends EventEmitter {
   save() {
     const list = this.devices.filter((d) => d.state !== 'stopping').map((d) => ({ slot: d.slot, serial: d.serial, port: d.port, state: d.state, pid: d.pid, qemuPid: d.qemuPid, startedAt: d.startedAt, paused: Boolean(d.paused), trimmed: Boolean(d.trimmed), avd: d.avd, installedApps: d.installedApps || undefined }));
     try {
+      // maintain() saves on every call (every 1.2 s while an app installs): only write when something changed, so the
+      // event loop doesn't stop for a write, a copy and a rename each time.
+      const text = JSON.stringify(list, null, 2);
+      if (text === this.savedText) return;
       fs.mkdirSync(cfg.DATA, { recursive: true });
-      writeFileSafe(REGISTRY, JSON.stringify(list, null, 2)); // never half-written, even on a power cut
+      writeFileSafe(REGISTRY, text); // never half-written, even on a power cut
+      this.savedText = text;
     } catch {}
   }
 
@@ -891,6 +902,12 @@ class DevicePool extends EventEmitter {
     // Closed while the pause command ran: don't suspend a process that is being ended, whose id Windows may soon
     // give to another program.
     if (device.state === 'stopping') return;
+    // A spare handed to a visitor while the pause command ran: not suspended, and its memory not handed back (it was
+    // paged out just as their app started). It is marked paused, so the wake-up already waiting resumes it.
+    if (unwanted()) {
+      device.paused = true;
+      return;
+    }
     device.paused = true;
     // Its memory goes back to Windows, and is taken again on wake (see roomFor). Only Windows can do that: on macOS and
     // Linux a frozen phone keeps its memory, which free memory already shows, so counting it again as promised
@@ -927,7 +944,7 @@ class DevicePool extends EventEmitter {
     device.paused = false;
     device.trimmed = false;
     for (let i = 0; i < 30; i++) {
-      if ((await shell(device.serial, 'echo ok', { timeout: 3000 }).catch(() => '')).includes('ok')) break;
+      if ((await quickShell(device.serial, 'echo ok', 3000).catch(() => '')).includes('ok')) break;
       await sleep(150);
     }
     if (device.state === 'stopping') return; // closed while waking: nothing more to set up
@@ -1011,7 +1028,7 @@ class DevicePool extends EventEmitter {
 
   // One look: can the phone reach the internet right now?
   async online(device) {
-    return / 204\b/.test(await shell(device.serial, INTERNET_PROBE, { timeout: 4000 }).catch(() => ''));
+    return / 204\b/.test(await quickShell(device.serial, INTERNET_PROBE, 4000).catch(() => ''));
   }
 
   async waitForInternet(device, budgetMs = 5000, { kickAfterMs = 0 } = {}) {
@@ -1020,7 +1037,7 @@ class DevicePool extends EventEmitter {
     const probe = INTERNET_PROBE;
     let kicks = 0;
     for (let i = 0; Date.now() - t0 < budgetMs; i++) {
-      const out = await shell(device.serial, probe, { timeout: 4000 }).catch(() => '');
+      const out = await quickShell(device.serial, probe, 4000).catch(() => '');
       if (/ 204\b/.test(out)) return i ? `, internet back after ${((Date.now() - t0) / 1000).toFixed(1)}s` : '';
       // Still offline: reconnect. A phone that lives on Wi-Fi gets its Wi-Fi switched off and on again (re-kicking once later if boot was busy).
       const elapsed = Date.now() - t0;
@@ -1066,7 +1083,7 @@ class DevicePool extends EventEmitter {
   // give each its own share of the CPU cores so an already-busy phone does not starve a phone booting in Split Mode.
   pinCores() {
     if (process.platform !== 'win32') return;
-    const n = Math.min(os.cpus().length, 30);
+    const n = Math.min(cfg.THREADS, 30);
     const all = 2 ** n - 1;
     const active = this.devices.filter((d) => !d.paused && d.qemuPid && (d.state === 'busy' || (d.state === 'booting' && d.forWaiter)));
     for (const d of this.devices) {
@@ -1177,7 +1194,11 @@ class DevicePool extends EventEmitter {
       ...cfg.emulatorDisplayArgs(),
     ];
     log('pool', `booting ${device.serial} (${this.kindOf(device.avd)})`);
-    this.spawnEmulator(args, device)
+    // Kept, so closing this phone while Windows is still launching it (PowerShell took 30-90 s on a busy PC) waits for
+    // the launch: its slot was freed at once before, the next phone started on the same port, and the late emulator
+    // then started a second phone there, whose close took the new one down with it.
+    device.launch = this.spawnEmulator(args, device);
+    device.launch
       .then(async (pid) => {
         device.pid = pid;
         device.spawnedAt = Date.now();
@@ -1241,7 +1262,7 @@ class DevicePool extends EventEmitter {
           throw Object.assign(new Error(`its saved start-up state does not load on this PC (${reason})`), { snapshot: true, driver: DRIVER_CHANGED.test(text), reason });
         }
       }
-      const out = await shell(device.serial, 'getprop sys.boot_completed', { timeout: 5000 }).catch(() => '');
+      const out = await quickShell(device.serial, 'getprop sys.boot_completed', 5000).catch(() => '');
       if (out.trim() === '1') break;
       if (Date.now() >= deadline) {
         // On a busy PC a start can take minutes (seen 2026-12-10 on a 6-core PC: 84 s and 164 s, while another phone
@@ -1264,7 +1285,7 @@ class DevicePool extends EventEmitter {
     await adb(device.serial, ['root'], { timeout: 20000 }).catch(() => {});
     await adb(device.serial, ['wait-for-device'], { timeout: 30000 }).catch(() => {});
     for (let i = 0; i < 30; i++) {
-      if ((await shell(device.serial, 'id -u', { timeout: 5000 }).catch(() => '')).trim()) break;
+      if ((await quickShell(device.serial, 'id -u', 5000).catch(() => '')).trim()) break;
       await sleep(100);
     }
     this.deviceAbis(device).catch(() => {});
@@ -1433,7 +1454,10 @@ class DevicePool extends EventEmitter {
   // This project's emulator processes, by console port: { port: [{ pid, name }] }. Only processes started from
   // this project's phone profiles (cfg.PHONES) are listed, never the visitor's own emulators.
   async ourEmulators() {
+    // Every profile this project makes starts with "handset" (handset-base, handset-light, handset-light-arm...): a
+    // phone of a profile no longer listed (after light-arm or setup --full rewrote the list) is still ours to stop.
     const avds = new Set(Object.values(cfg.PHONES));
+    const ours = (avd) => avds.has(avd) || /^handset[\w.-]*$/.test(avd || '');
     const found = new Map();
     try {
       let list = [];
@@ -1441,13 +1465,15 @@ class DevicePool extends EventEmitter {
         const { stdout } = await run('powershell', ['-NoProfile', '-NonInteractive', '-Command', "@(Get-CimInstance Win32_Process -Filter \"Name like 'emulator%' or Name like 'qemu-system%'\" | Select-Object ProcessId, Name, CommandLine) | ConvertTo-Json -Compress"], { timeout: 20000 });
         list = [].concat(JSON.parse(stdout.trim() || '[]')).map((p) => ({ pid: p.ProcessId, name: p.Name, cmd: p.CommandLine || '' }));
       } else {
-        const { stdout } = await run('ps', ['-eo', 'pid=,comm=,args='], { timeout: 10000 });
-        list = stdout.split('\n').map((l) => l.trim().match(/^(\d+)\s+(\S+)\s+(.*)$/)).filter(Boolean).map((m) => ({ pid: Number(m[1]), name: m[2], cmd: m[3] }));
+        // ucomm: the program's short name on both Linux and macOS (macOS's comm is the whole path, so no phone was
+        // ever found there).
+        const { stdout } = await run('ps', ['-eo', 'pid=,ucomm=,args='], { timeout: 10000 });
+        list = stdout.split('\n').map((l) => l.trim().match(/^(\d+)\s+(\S+)\s+(.*)$/)).filter(Boolean).map((m) => ({ pid: Number(m[1]), name: path.basename(m[2]), cmd: m[3] }));
       }
       for (const p of list) {
         const avd = (p.cmd.match(/-avd\s+"?([\w.-]+)/) || [])[1];
         const port = Number((p.cmd.match(/-port\s+"?(\d+)/) || [])[1]);
-        if (!port || !avds.has(avd) || !/^(emulator|qemu-system)/i.test(p.name)) continue;
+        if (!port || !ours(avd) || !/^(emulator|qemu-system)/i.test(p.name)) continue;
         if (!found.has(port)) found.set(port, []);
         found.get(port).push({ pid: p.pid, name: p.name });
       }
@@ -1483,6 +1509,10 @@ class DevicePool extends EventEmitter {
     this.reservedBy.set(device.slot, (this.reservedBy.get(device.slot) || 0) + 1);
     this.reserved.add(device.slot);
     try {
+      if (device.launch && !device.pid) {
+        const pid = await device.launch.catch(() => null);
+        if (pid && !device.pid) device.pid = pid;
+      }
       // The launcher first, so it doesn't react to its emulator ending; then the emulator itself. A stored process id
       // may be old: once an emulator has died, Windows can give its number to an unrelated program, so an id is only
       // ended while it still belongs to an emulator (or qemu) program.
@@ -1493,7 +1523,9 @@ class DevicePool extends EventEmitter {
       const procs = known.filter((p, i) => images[i] === null || /^(emulator|qemu)/i.test(images[i]));
       if (!device.qemuPid) {
         // Emulator not identified yet (stopped while starting): look it up, so it is not left running.
-        for (const p of (await this.ourEmulators()).get(device.port) || []) if (!procs.some((x) => x.pid === p.pid)) procs.push(p);
+        // Never another phone's processes, should one already be running on this port.
+        const others = new Set(this.devices.filter((d) => d !== device).flatMap((d) => [d.pid, d.qemuPid]).filter(Boolean));
+        for (const p of (await this.ourEmulators()).get(device.port) || []) if (!procs.some((x) => x.pid === p.pid) && !others.has(p.pid)) procs.push(p);
       }
       if (!procs.length) {
         await adb(device.serial, ['emu', 'kill'], { timeout: 5000 }).catch(() => {}); // nothing known to end: ask it to quit
@@ -1539,11 +1571,15 @@ class DevicePool extends EventEmitter {
     await sleep(1500); // Windows finishes its record and dump before the process is gone, but give it a moment
     const rec = await crashinfo.windowsRecord(pid);
     let dump = null;
-    let file = pid && path.join(DUMPS, `qemu-system-x86_64-headless.exe.${pid}.dmp`);
-    if (!file || !fs.existsSync(file)) {
-      const recent = fs.existsSync(DUMPS) ? fs.readdirSync(DUMPS).filter((f) => /^qemu.*\.dmp$/i.test(f)).map((f) => path.join(DUMPS, f)).filter((f) => Date.now() - fs.statSync(f).mtimeMs < 120000) : [];
-      file = recent[0] || null;
-    }
+    // This phone's own dump (named after its process id, whatever the program is called: with a hidden window it is
+    // not "-headless"), else the newest from the last 2 minutes. It used to take the first in folder order, which
+    // could be another phone's.
+    let file = null;
+    try {
+      const recent = fs.existsSync(DUMPS) ? fs.readdirSync(DUMPS).filter((f) => /^qemu.*\.dmp$/i.test(f)).map((f) => ({ f: path.join(DUMPS, f), t: fs.statSync(path.join(DUMPS, f)).mtimeMs })).filter((x) => Date.now() - x.t < 120000) : [];
+      const own = pid && recent.find((x) => path.basename(x.f).endsWith(`.${pid}.dmp`));
+      file = own ? own.f : (recent.sort((a, b) => b.t - a.t)[0] || {}).f || null;
+    } catch {}
     if (file) {
       try {
         dump = crashinfo.analyzeDump(file);

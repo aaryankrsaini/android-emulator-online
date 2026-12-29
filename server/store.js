@@ -100,7 +100,7 @@ function setRemoved(id, removed) {
 function publicView(meta) {
   if (!meta) return null;
   if (meta.dev) return { ...meta, screenshot: null };
-  const { ownerHash, files, accounts: _accounts, loginTexts: _loginTexts, fillMode: _fillMode, ...rest } = meta;
+  const { ownerHash, files, obbs: _obbs, accounts: _accounts, loginTexts: _loginTexts, fillMode: _fillMode, ...rest } = meta;
   const base = `/api/apps/${meta.id}/files/`;
   let icon = null;
   if (meta.icon && meta.icon.kind === 'image') icon = { kind: 'image', url: base + meta.icon.file };
@@ -224,7 +224,9 @@ function rememberLoginTexts(appId, labels) {
   const set = new Set(meta.loginTexts || []);
   for (const l of labels) if (l && l.length < 80) set.add(l);
   const next = [...set].slice(-60);
-  if (next.length === (meta.loginTexts || []).length) return;
+  const old = meta.loginTexts || [];
+  // Compared by content: once 60 were kept the count stayed 60, so new labels were never learned.
+  if (next.length === old.length && next.every((l, i) => l === old[i])) return;
   meta.loginTexts = next;
   save(meta);
 }
@@ -278,6 +280,7 @@ async function createFromUpload(req, fileName) {
     let info;
     let files;
     let baseFile;
+    let obbs = [];
     if (ext === '.apk') {
       baseFile = 'base.apk';
       await fs.promises.rename(upload, path.join(dir, baseFile));
@@ -288,6 +291,7 @@ async function createFromUpload(req, fileName) {
       const bundle = await apk.unpackBundle(upload, dir);
       await fs.promises.unlink(upload);
       ({ info, files } = bundle);
+      obbs = bundle.obbs || [];
       baseFile = bundle.base;
     }
 
@@ -296,7 +300,7 @@ async function createFromUpload(req, fileName) {
       return null;
     });
     let size = 0;
-    for (const f of files) size += fs.statSync(path.join(dir, f)).size;
+    for (const f of [...files, ...obbs.map((o) => o.file)]) size += fs.statSync(path.join(dir, f)).size;
 
     const ownerKey = newId(18);
     const meta = {
@@ -312,6 +316,7 @@ async function createFromUpload(req, fileName) {
       abis: info.abis,
       activity: info.activity || null,
       files,
+      ...(obbs.length ? { obbs } : {}),
       size,
       icon,
       createdAt: Date.now(),

@@ -74,7 +74,7 @@ function reverse(serial, command, { port = 5037, timeoutMs = 5000 } = {}) {
     const finish = () => {
       const text = buf.toString();
       const fail = /FAIL[0-9a-f]{4}([\s\S]*)/i.exec(text);
-      if (fail) return done(new Error(fail[1].trim() || 'adb refused'));
+      if (fail) return done(Object.assign(new Error(fail[1].trim() || 'adb refused'), { refused: true }));
       if (!text.startsWith('OKAY')) return done(new Error('adb closed the connection'));
       done(null, text.replace(/^(OKAY)+/, '').replace(/^[0-9a-f]{4}/i, ''));
     };
@@ -133,6 +133,20 @@ function devices({ port = 5037, timeoutMs = 5000 } = {}) {
   });
 }
 
+// A short command on the phone, for the loops that ask again every 100-300 ms (has it started, is it awake, is it
+// online): through the adb server already running, instead of starting adb.exe for every look (a boot was 40-160
+// launches). Only if no adb server answers at all is adb.exe used, which also starts one. A phone that is not ready
+// yet is an error, as with shell().
+async function quickShell(serial, command, timeoutMs = 5000) {
+  // Through module.exports, so whatever stands in for these (the tests' stand-in phone) is used here too.
+  try {
+    return (await module.exports.execOut(serial, command, timeoutMs)).toString('utf8');
+  } catch (e) {
+    if (e && e.code === 'ECONNREFUSED') return module.exports.shell(serial, command, { timeout: timeoutMs });
+    throw e;
+  }
+}
+
 async function screencap(serial) {
   try {
     const png = await execOut(serial, 'screencap -p');
@@ -142,4 +156,4 @@ async function screencap(serial) {
   return stdout;
 }
 
-module.exports = { adb, shell, screencap, reverse, execOut, devices };
+module.exports = { adb, shell, quickShell, screencap, reverse, execOut, devices };

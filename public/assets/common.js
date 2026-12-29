@@ -726,6 +726,7 @@ const Handset = (() => {
       return el('div', { class: `in-use-row${tag ? ' is-current' : ''}`, role: 'menuitem' },
         el('span', { class: 'in-use-main' }, ic, el('span', { class: 'in-use-text' }, title, el('span', {}, meta))), x);
     }
+    let lastSig = '';
     function render(phones) {
       const current = opts.current ? opts.current() : null;
       const sessions = (phones ? phones.sessions : []).filter((s) => !ending.has(s.id));
@@ -749,6 +750,11 @@ const Handset = (() => {
         return row(icon(s.app, 36), s.app.name, mine ? 'Current' : '', meta, what, () => end(s.id, `/api/sessions/${encodeURIComponent(s.id)}?close=1`, mine ? 'this session' : s.app.name));
       });
       for (const o of orphans) rows.push(row(phoneIcon(), 'Phone with no session', '', o.serial, 'Shut this phone down', () => end(o.serial, `/api/phones/${o.serial}`, 'the phone')));
+      // Rebuilt only when something in it changed: the 10-second refresh used to swap the rows under the mouse or the
+      // keyboard while the menu was open (focus was lost, a click on × could miss).
+      const sig = JSON.stringify([current, sessions.map((s) => [s.id, s.state, s.phone, s.display, s.open, s.app.name]), orphans.map((o) => o.serial), Math.floor(Date.now() / 60000)]);
+      if (sig === lastSig && menu.children.length) return;
+      lastSig = sig;
       menu.replaceChildren(...rows);
     }
     async function refresh() {
@@ -790,7 +796,12 @@ const Handset = (() => {
       close();
     }, true);
     refresh();
-    setInterval(() => !document.hidden && refresh(), 10000);
+    // One look at a time: while the server starts, each look waits up to 90 s, and a new one every 10 s piled up.
+    let looking = null;
+    setInterval(() => {
+      if (document.hidden || looking) return;
+      looking = refresh().finally(() => (looking = null));
+    }, 10000);
     return { refresh };
   }
 

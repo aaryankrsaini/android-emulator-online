@@ -27,7 +27,7 @@ const { adb } = require('../server/adb');
     const name = await adb(serial, ['emu', 'avd', 'name'], { timeout: 5000 })
       .then((r) => String(r.stdout).split(/\r?\n/)[0].trim())
       .catch(() => '');
-    if (avds.has(name) || saved.some((s) => s.serial === serial)) slots.add(slotOf(port));
+    if (avds.has(name) || /^handset[\w.-]*$/.test(name) || saved.some((s) => s.serial === serial)) slots.add(slotOf(port));
     else console.log(`left ${serial} running (${name || 'unknown profile'}: not one of this project's phones)`);
   }
   const ours = [...slots].filter((s) => Number.isInteger(s) && s >= 0 && s < cfg.MAX_SLOTS);

@@ -6,10 +6,10 @@ const { PortMirror } = require('./devports');
 const { ScrcpyStream, MSG } = require('./scrcpy');
 const fs = require('fs');
 const path = require('path');
-const { signIn, typeText, looksSignedOut, onSignInScreen, grantEverything, keyboardShown } = require('./autologin');
+const { signIn, typeText, readScreen, looksSignedOut, onSignInScreen, grantEverything, keyboardShown } = require('./autologin');
 const appstate = require('./appstate');
 const apk = require('./apk');
-const { newId, log, sleep, readJson, writeFileSafe } = require('./util');
+const { newId, sha256, log, sleep, readJson, writeFileSafe } = require('./util');
 
 const KEYCODE = { back: 4, home: 3, recents: 187, power: 26, volup: 24, voldown: 25 };
 const SESSIONS_FILE = path.join(cfg.DATA, 'sessions.json');
@@ -150,7 +150,8 @@ class SessionManager {
         for (const s of own) if (s.seen && !s.client && !s.app.dev) this.end(s, "This phone's tab was closed, and its memory was needed for a new phone.");
       }
     } else {
-      const mine = this.active().filter((s) => s.ip === ip);
+      // Only visitors' phones count: the phones of the person on this PC arrive from the same address through a tunnel.
+      const mine = this.active().filter((s) => !s.local && s.ip === ip);
       if (mine.length >= cfg.MAX_SESSIONS_PER_IP) {
         const err = new Error(`You already have ${mine.length} phone${mine.length > 1 ? 's' : ''} running. End one before starting another.`);
         err.status = 429;
@@ -312,6 +313,13 @@ class SessionManager {
     const args = files.length > 1 ? ['install-multiple', ...flags, ...files] : ['install', ...flags, files[0]];
     const { stdout } = await adb(device.serial, args, { timeout });
     if (!/Success/.test(stdout)) throw Object.assign(new Error(stdout), { stdout });
+    // Expansion files from an .xapk go where the app looks for them, as Play would put them.
+    for (const o of app.obbs || []) {
+      if (!SAFE_NAME.test(app.package) || !/^[\w.-]+\.obb$/.test(o.name) || !/^[\w.-]+$/.test(o.file)) continue;
+      const dir = `/sdcard/Android/obb/${app.package}`;
+      await shell(device.serial, `mkdir -p '${dir}'`, { timeout: 15000 });
+      await adb(device.serial, ['push', path.join(cfg.APPS_DIR, app.id, o.file), `${dir}/${o.name}`], { timeout });
+    }
   }
 
   // Which processor type the app installs as on this phone, or null when this kind of phone can't run it.
@@ -360,7 +368,7 @@ class SessionManager {
       .catch(() => {})
       .finally(() => {
         // Not taken after all (the page was closed): freeze it again.
-        setTimeout(() => device.state === 'ready' && this.pool.pause(device, { trim: true }), 60000);
+        setTimeout(() => device.state === 'ready' && this.pool.pause(device, { trim: true, spare: true }), 60000); // spare: not once someone took it
       });
   }
 
@@ -428,13 +436,15 @@ class SessionManager {
       session.displayReady = true;
       if (session.wantDisplay) await this.setDisplay(session, session.wantDisplay.size, session.wantDisplay.orient).catch(() => {});
       if (gone()) return;
-      if (session.client) this.startStream(session);
+      if (session.client && !session.hidden) this.startStream(session);
       this.setState(session, 'running');
+      this.rearmHidden(session);
       log('session', `${session.id.slice(0, 6)} Developer phone ready on ${device.serial}, ${((Date.now() - session.createdAt) / 1000).toFixed(1)}s after it was asked for`);
       this.hasEmptyHome(device).catch(() => {});
       this.pool.finishPostLaunch(device);
     } finally {
       device.settingUp = false;
+      this.rearmHidden(session);
       this.pool.maintain();
     }
   }
@@ -555,7 +565,8 @@ class SessionManager {
       // (1 s on a phone woken from a freeze: it is normally online already, the check itself takes 0.2-0.8 s).
       if (device.netReady) await Promise.race([device.netReady, sleep(device.netWaitMs || 5000)]).catch(() => {});
       if (gone()) return;
-      if (session.client) this.startStream(session);
+      // Not for a tab in the background: its video would be encoded for nobody until the visitor came back.
+      if (session.client && !session.hidden) this.startStream(session);
       await this.launch(session, device, { applyAngle: true });
       if (gone()) return;
       session.freshApp = true; // just installed and opened: signed out, on its first screen (see loginAs)
@@ -573,6 +584,7 @@ class SessionManager {
       if (!session.client) this.armPause(session);
     } finally {
       device.settingUp = false;
+      this.rearmHidden(session);
       this.pool.maintain();
     }
 
@@ -793,7 +805,7 @@ class SessionManager {
     const pkg = session.app.package;
     if (!SAFE_NAME.test(pkg) || !device) return;
     const serial = device.serial;
-    grantEverything(serial, pkg).catch(() => {}); // reads the permission list once; granting waits for a sign-in
+    grantEverything(serial, pkg, session.app.id).catch(() => {}); // reads the permission list once; granting waits for a sign-in
     // A phone that did not answer in time (null) is asked again at the first sign-in; only a real answer is kept.
     if (device.root === undefined) appstate.hasRoot(serial).then((r) => r !== null && device.root === undefined && (device.root = r)).catch(() => {});
     if (!device.display) {
@@ -820,10 +832,10 @@ class SessionManager {
   }
 
   async loginAs(session, accountId) {
-    if (session.state !== 'running' || session.login) return;
+    if (session.state !== 'running' || session.login || session.appBusy) return;
     await this.wake(session);
     // Waking can take a moment: a second press, or the end of the session, may have happened meanwhile.
-    if (session.state !== 'running' || session.login || !session.device) return;
+    if (session.state !== 'running' || session.login || session.appBusy || !session.device) return;
     const account = store.account(session.app, accountId);
     if (!account) return this.broadcast(session, { type: 'login', state: 'failed', label: '', message: 'That account no longer exists.' });
     const { app } = session;
@@ -880,7 +892,7 @@ class SessionManager {
       // Permissions survive logging out (they are not app data), so grant them once per phone.
       const device = session.device;
       device.granted = device.granted || new Set();
-      const grants = device.granted.has(pkg) ? ':' : await grantEverything(serial, pkg);
+      const grants = device.granted.has(pkg) ? ':' : await grantEverything(serial, pkg, app.id);
       device.savedAt = device.savedAt || {};
       const phase = (name, since) => log('session', `${session.id.slice(0, 6)}   ${name} ${((Date.now() - since) / 1000).toFixed(1)}s`);
       // Press Home through the video connection (instant) so the app stops drawing before it is closed. The screen
@@ -896,7 +908,9 @@ class SessionManager {
 
       // 1) Fast path: put back this account's saved sign-in and reopen the app. It is checked before the phone is
       // handed back, never in the background while it is in use (resetting the app then would lose the visitor's work).
-      const saved = this.stateFile(session, account.id);
+      // Named after the account and what it signs in with: an account edited to another user must not get back the
+      // previous user's saved sign-in (it reported "restored" while the app showed the old user).
+      const saved = this.stateFile(session, `${account.id}-${sha256(JSON.stringify([account.username, account.password, account.extras])).slice(0, 12)}`);
       if (root && fs.existsSync(saved)) {
         step('Restoring saved sign-in');
         const tp = Date.now();
@@ -1021,6 +1035,7 @@ class SessionManager {
     } finally {
       finished();
       if (release) release();
+      this.rearmHidden(session);
       if (session.device) shell(serial, 'settings put secure show_ime_with_hard_keyboard 1', { timeout: 10000 }).catch(() => {});
     }
   }
@@ -1095,21 +1110,39 @@ class SessionManager {
   // Types one saved value into whatever field is focused on the phone (for signing in by hand).
   // which: 'username' | 'password' | 'extra:<n>'
   async typeField(session, accountId, which) {
-    if (!session.device) return;
+    // Not into the middle of an automatic sign-in, which is filling the form itself.
+    if (!session.device || session.state !== 'running' || session.login) return;
     await this.wake(session);
     const account = store.account(session.app, accountId);
     if (!account) return;
     const extra = /^extra:(\d)$/.exec(which);
     const value = which === 'username' ? account.username : which === 'password' ? account.password : extra && account.extras[Number(extra[1])] ? account.extras[Number(extra[1])].value : '';
     if (!value) return;
+    // Visitors on a shared link may sign in as an account but never see its password: typed into a plain text box
+    // it showed on the video. So for them it goes only into a box the phone reports as a focused password box.
+    if (which === 'password' && !session.local) {
+      const ui = await readScreen(session.device.serial, session.device.a11y).catch(() => null);
+      if (!ui || !ui.nodes.some((n) => n.focused && n.password)) return this.broadcast(session, { type: 'info', text: 'Tap the password box first.' });
+    }
     if (session.stream) session.stream.text(value);
     else await typeText(session.device.serial, value, session.device.a11y).catch(() => {});
   }
 
   async appAction(session, kind) {
-    if (session.state !== 'running' || session.login) return;
+    // appBusy is set before the first wait: a double-click on Restart, or Restart then a sign-in, used to run both.
+    if (session.state !== 'running' || session.login || session.appBusy) return;
+    session.appBusy = true;
+    try {
+      await this.appActionNow(session, kind);
+    } finally {
+      session.appBusy = false;
+      this.rearmHidden(session);
+    }
+  }
+
+  async appActionNow(session, kind) {
     await this.wake(session);
-    if (session.state !== 'running' || session.login) return; // a sign-in, a second press or the end came in while waking
+    if (session.state !== 'running' || session.login) return; // a sign-in or the end came in while waking
     const pkg = session.app.package;
     if (!SAFE_NAME.test(pkg)) return;
     const device = session.device;
@@ -1226,7 +1259,16 @@ class SessionManager {
   // Make sure the session's phone is running (it may have been paused while nobody was watching).
   async wake(session) {
     clearTimeout(session.timers.pause);
-    if (session.device && session.device.paused) await this.pool.resume(session.device);
+    // Also while a freeze is still under way (it takes seconds when adb is slow): coming back to the tab then used to
+    // find the phone not paused yet, so nothing woke it, and the freeze finished under a phone that was on screen.
+    const d = session.device;
+    if (d && (d.paused || d.pausing)) await this.pool.resume(d);
+  }
+
+  // A tab hidden while its phone was starting, opening the app or signing in: the hidden-tab timer skipped the freeze
+  // then (and was not armed again), so the phone ran at full speed for a tab nobody looked at. Arm it again.
+  rearmHidden(session) {
+    if (session.hidden && session.client && session.state !== 'ended') this.onVisibility(session, true);
   }
 
   // The visitor's tab was hidden or shown again. Switching to another tab and back must be instant, so the video
@@ -1236,11 +1278,15 @@ class SessionManager {
     session.hidden = hidden;
     clearTimeout(session.timers.pause);
     if (hidden) {
-      session.timers.pause = setTimeout(() => {
+      const later = () => {
         if (!session.hidden) return;
         this.stopStream(session);
-        if (!session.login && session.device && !session.device.settingUp && !session.app.dev) this.pool.pause(session.device);
-      }, cfg.PAUSE_HIDDEN_SECONDS * 1000);
+        if (session.app.dev || !session.device || session.state === 'ended') return;
+        // Still being set up or signing in: look again shortly instead of leaving it running for good.
+        if (session.login || session.device.settingUp) session.timers.pause = setTimeout(later, 5000);
+        else this.pool.pause(session.device);
+      };
+      session.timers.pause = setTimeout(later, cfg.PAUSE_HIDDEN_SECONDS * 1000);
     } else if (session.device && session.client) {
       if (session.stream && !session.device.paused) return; // still live: nothing to restart
       const ws = session.client;
@@ -1288,7 +1334,10 @@ class SessionManager {
     stream.on('clipboard', (text) => live() && this.broadcast(session, { type: 'clipboard', text }));
     stream.on('packet', (p) => {
       if (!live()) return;
-      if (!p.config) session.lastFrameAt = Date.now();
+      if (!p.config) {
+        session.lastFrameAt = Date.now();
+        session.streamRetries = 0; // only frames that really arrive count as a working stream (see 'close')
+      }
       if (ws.readyState !== 1) return;
       // If the visitor's connection cannot keep up, skip frames until the next keyframe instead of building lag.
       if (!p.config) {
@@ -1332,10 +1381,10 @@ class SessionManager {
         this.end(session, 'Lost the connection to the phone screen.', true);
       }
     });
+    // streamRetries is not reset here: a screen program that connects and then dies at once (an encoder that refuses
+    // the size) used to be restarted forever, every 250 ms.
     stream.start().then(
-      () => {
-        session.streamRetries = 0;
-      },
+      () => {},
       (err) => {
         log('session', `${session.id.slice(0, 6)} stream failed: ${err.message}`);
         stream.close('start failed');

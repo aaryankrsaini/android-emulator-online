@@ -2,6 +2,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
 const { pipeline } = require('stream');
 const { WebSocketServer } = require('ws');
 const cfg = require('./config');
@@ -10,6 +11,7 @@ const { DevicePool } = require('./pool');
 const { SessionManager } = require('./sessions');
 const { screencap } = require('./adb');
 const { log, readJson: readJsonFile, writeFileSafe } = require('./util');
+const { currentVersion, checkForUpdate } = require('./version');
 
 const pool = new DevicePool();
 const sessions = new SessionManager(pool);
@@ -62,6 +64,41 @@ const DEFAULTS_FILE = path.join(cfg.DATA, 'defaults.json');
 function readDefaults() {
   const v = readJsonFile(DEFAULTS_FILE, {});
   return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+
+// ---------- updates: the Update button on the home page ----------
+let version = null; // the version this server was started with
+currentVersion(cfg.ROOT).then((v) => (version = v));
+const UPDATE_FILE = path.join(cfg.DATA, 'update.json'); // written by scripts/update.js
+let updateCheck = { until: 0, result: null };
+function updateAvailable() {
+  if (!cfg.CHECK_UPDATES) return false;
+  if (Date.now() > updateCheck.until) {
+    const mine = { until: Date.now() + 6 * 3600000 };
+    mine.result = checkForUpdate(cfg.ROOT).then((r) => r.available, () => {
+      mine.until = Date.now() + 15 * 60000; // offline, or not a copy that can be updated: ask again later
+      return false;
+    });
+    updateCheck = mine;
+  }
+  return updateCheck.result;
+}
+function updateState() {
+  const s = readJsonFile(UPDATE_FILE, {}) || {};
+  // One that was cut off (the computer was switched off) must not block the button forever.
+  return s.state === 'running' && Date.now() - s.at > 15 * 60000 ? {} : s;
+}
+// Runs on its own, because it stops this server on the way.
+function startUpdate() {
+  writeFileSafe(UPDATE_FILE, JSON.stringify({ state: 'running', message: '', at: Date.now() }));
+  const script = path.join(cfg.ROOT, 'scripts', 'update.js');
+  // This server's port, so the new version comes back at the address the page is open on.
+  const opts = { cwd: cfg.ROOT, env: { ...process.env, PORT: String(cfg.PORT) }, detached: true, stdio: 'ignore' };
+  const child = process.platform === 'win32'
+    ? spawn('cmd.exe', ['/d', '/c', `start "Updating Android Emulator Online" /min "${process.execPath}" "${script}" --from-page`], { ...opts, windowsVerbatimArguments: true })
+    : spawn(process.execPath, [script, '--from-page'], opts);
+  child.on('error', (e) => writeFileSafe(UPDATE_FILE, JSON.stringify({ state: 'failed', message: e.message, at: Date.now() })));
+  child.unref();
 }
 
 function json(res, status, body) {
@@ -335,7 +372,17 @@ async function route(req, res) {
     });
     return res.end(png);
   }
-  if (req.method === 'GET' && p === '/api/status') return json(res, 200, { app: 'android-emulator-online', pool: pool.stats() });
+  if (req.method === 'GET' && p === '/api/status') return json(res, 200, { app: 'android-emulator-online', pool: pool.stats(), ...(localAdmin(req) ? { version } : {}) });
+  // Only for someone on this PC: visitors on a shared link neither see nor start updates.
+  if (p === '/api/update' && (req.method === 'GET' || req.method === 'POST')) {
+    if (!localAdmin(req)) return json(res, 403, { error: 'Updates can only be started on the computer this runs on.' });
+    const { state, message } = updateState();
+    if (req.method === 'POST') {
+      if (state !== 'running') startUpdate();
+      return json(res, 202, { state: 'running' });
+    }
+    return json(res, 200, { state, message, available: state !== 'running' && (await updateAvailable()) });
+  }
 
   json(res, 404, { error: 'Not found' });
 }

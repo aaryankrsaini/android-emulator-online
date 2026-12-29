@@ -1754,7 +1754,13 @@
 
     const note = el('p', { class: 'extras-note' }, 'Typed before the username, for apps that first ask for something like an organisation code.');
     const extras = el('div', { class: 'extras' }, note);
-    const sync = () => (note.hidden = !extras.querySelector('.extra-row'));
+    // Up to 4 steps can be saved (the server refuses more), so "Add a step" goes away at the fourth.
+    let addBtn = null;
+    const sync = () => {
+      const rows = extras.querySelectorAll('.extra-row').length;
+      note.hidden = !rows;
+      if (addBtn) addBtn.hidden = rows >= 4;
+    };
     const addExtra = (e = { label: '', value: '' }) => {
       const remove = el('button', { class: 'icon-btn', type: 'button', title: 'Remove this step', 'aria-label': 'Remove this step' });
       remove.innerHTML = ICON_X;
@@ -1779,9 +1785,10 @@
         el('label', { for: ids[2] }, 'Password'), el('div', { class: 'pw' }, pass, eye)),
       extras,
       el('div', { class: 'acct-edit-foot' },
-        el('button', { class: 'link-btn', type: 'button', onclick: () => addExtra().querySelector('input').focus() }, 'Add a step before the username'),
+        (addBtn = el('button', { class: 'link-btn', type: 'button', onclick: () => addExtra().querySelector('input').focus() }, 'Add a step before the username')),
         el('button', { class: 'btn btn-quiet', type: 'button', onclick: () => box.remove() }, 'Remove')),
     );
+    sync();
     box.dataset.id = a.id || '';
     return box;
   }

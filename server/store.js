@@ -21,6 +21,8 @@ try {
 } catch {}
 
 const ACCEPTED = ['.apk', '.apks', '.xapk', '.apkm'];
+// Steps typed before the username (like an organisation code), per account.
+const MAX_EXTRAS = 4;
 const cache = new Map();
 
 const dirOf = (id) => path.join(APPS_DIR, id);
@@ -186,10 +188,12 @@ function setAccounts(id, ownerKey, input, { admin = false } = {}) {
       username: str(a && a.username, 200).trim(),
       password: str(a && a.password, 200),
       extras: (Array.isArray(a && a.extras) ? a.extras : [])
-        .slice(0, 4)
         .map((e) => ({ label: str(e && e.label, 40).trim(), value: str(e && e.value, 200).trim() }))
         .filter((e) => e.label || e.value),
     };
+    // Steps past the fourth used to be dropped without a word when saving; the page now stops at four, and a
+    // longer list (pasted or imported) is refused with the reason instead of losing steps.
+    if (acc.extras.length > MAX_EXTRAS) throw Object.assign(new Error(`Account ${i + 1}${acc.label ? ` (${acc.label})` : ''} has ${acc.extras.length} steps before the username; up to ${MAX_EXTRAS} can be saved.`), { status: 400 });
     if (!acc.username && !acc.password) throw Object.assign(new Error(`Account ${i + 1}${acc.label ? ` (${acc.label})` : ''} needs a username or a password.`), { status: 400 });
     return acc;
   });
@@ -357,4 +361,4 @@ function saveScreenshot(id, png) {
 
 const installFiles = (meta) => meta.files.map((f) => path.join(dirOf(meta.id), f));
 
-module.exports = { DEV_PHONE, get, listLocal, recent, setRemoved, publicView, createFromUpload, remove, filePath, saveScreenshot, installFiles, validId, ownerAccounts, setAccounts, account, stateFile, rememberLoginTexts, rememberFillMode };
+module.exports = { MAX_EXTRAS, DEV_PHONE, get, listLocal, recent, setRemoved, publicView, createFromUpload, remove, filePath, saveScreenshot, installFiles, validId, ownerAccounts, setAccounts, account, stateFile, rememberLoginTexts, rememberFillMode };

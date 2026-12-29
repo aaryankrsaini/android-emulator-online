@@ -9,7 +9,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const cfg = require('./config');
-const { adb, shell } = require('./adb');
+const { adb, shell, execOut, devices: adbDevices } = require('./adb');
 const { run, sleep, log, readJson, writeFileSafe } = require('./util');
 const { privateRanges } = require('./devports');
 const a11y = require('./a11y');
@@ -256,7 +256,7 @@ class DevicePool extends EventEmitter {
       if (cfg.KEEP_PHONES_ON_RESTART && prev && online.has(serial) && (prev.state === 'busy' || prev.state === 'ready')) {
         // A phone from before the restart is still running: take it over.
         const d = new Device(slot);
-        Object.assign(d, { startedAt: prev.startedAt, state: prev.state, pid: prev.pid || null, qemuPid: prev.qemuPid || null, paused: Boolean(prev.paused), trimmed: Boolean(prev.trimmed), avd: prev.avd || cfg.AVD, adopted: true, installedApps: prev.installedApps && typeof prev.installedApps === 'object' ? { ...prev.installedApps } : undefined });
+        Object.assign(d, { startedAt: prev.startedAt, state: prev.state, pid: prev.pid || null, qemuPid: prev.qemuPid || null, paused: Boolean(prev.paused), trimmed: Boolean(prev.trimmed) && process.platform === 'win32', avd: prev.avd || cfg.AVD, adopted: true, installedApps: prev.installedApps && typeof prev.installedApps === 'object' ? { ...prev.installedApps } : undefined });
         // The saved process ids may be stale (the PC restarted, or the phone was started again by hand, and Windows
         // reuses ids): use the ones really running on this phone's port, and none (adb decides) when none match.
         const procs = running.get(d.port) || [];
@@ -304,7 +304,7 @@ class DevicePool extends EventEmitter {
     this.cleanTempFiles();
     this.watch();
     const limit = cfg.MAX_DEVICES ? `up to ${cfg.MAX_DEVICES} phones` : `as many phones as memory allows (${(os.freemem() / 1024 ** 3).toFixed(1)} GB free now; ${cfg.MEMORY_RESERVE_MB} MB kept for Windows)`;
-    log('pool', `ready: ${limit}, keeping spares: ${this.spareAvds().map((a) => `${this.sparesWanted(a)} ${this.kindOf(a)}`).join(', ')} (snapshot ${cfg.SNAPSHOT}, recent apps installed in advance: ${cfg.PREINSTALL_APPS})`);
+    log('pool', `ready: ${limit}, keeping spares: ${this.spareAvds().map((a) => `${this.sparesWanted(a)} ${this.kindOf(a)}`).join(', ')} (snapshot ${cfg.SNAPSHOT}, recent apps installed in advance: ${cfg.PREINSTALL_APPS})${cfg.LOW_END ? `; low-end PC: video up to ${cfg.MAX_SIZE} px at ${cfg.MAX_FPS} fps (LOW_END_PC=0 turns this off)` : ''}`);
     this.maintain();
   }
 
@@ -319,10 +319,17 @@ class DevicePool extends EventEmitter {
 
   // strict: a failed look throws instead of reading as "no phones" (the watcher must not count that against phones).
   async onlineSerials(strict = false) {
-    const { stdout } = await adb(null, ['devices'], { timeout: 10000 }).catch((e) => {
-      if (strict) throw e;
-      return { stdout: '' };
-    });
+    // Asked of the adb server directly (no program started); only if none answers is adb.exe started, which also
+    // starts the adb server for the next look.
+    const stdout = await adbDevices().catch(() =>
+      adb(null, ['devices'], { timeout: 10000 }).then(
+        (r) => r.stdout,
+        (e) => {
+          if (strict) throw e;
+          return '';
+        },
+      ),
+    );
     return new Set(stdout.split(/\r?\n/).filter((l) => /^emulator-\d+\s+device\b/.test(l)).map((l) => l.split(/\s+/)[0]));
   }
 
@@ -361,7 +368,11 @@ class DevicePool extends EventEmitter {
     for (const d of [...this.devices]) {
       if (d.state !== 'busy' || d.paused || !online.has(d.serial) || now - (d.androidAt || 0) < 30000) continue;
       d.androidAt = now;
-      const out = await shell(d.serial, 'echo "s=$(pidof system_server) b=$(getprop sys.boot_completed)"', { timeout: 8000 }).catch(() => null);
+      // Through the adb server already running (execOut), not by starting adb.exe for every phone every half-minute.
+      const out = await execOut(d.serial, 'echo "s=$(pidof system_server) b=$(getprop sys.boot_completed)"', 8000).then(
+        (b) => b.toString(),
+        () => shell(d.serial, 'echo "s=$(pidof system_server) b=$(getprop sys.boot_completed)"', { timeout: 8000 }).catch(() => null),
+      );
       if (out === null || !this.devices.includes(d) || d.state !== 'busy') continue; // slow adb: the watcher handles a phone that is really gone
       const pid = (out.match(/s=(\d+)/) || [])[1];
       const ok = Boolean(pid) && /b=1\b/.test(out);
@@ -875,18 +886,26 @@ class DevicePool extends EventEmitter {
     // whole core of a 6-core PC, which made every other phone start slowly.
     if (device.keepWifi && !this.ownWifi(device)) return;
     if (unwanted()) return;
-    const r = await adb(device.serial, ['emu', 'avd', 'pause'], { timeout: 10000 }).catch(() => null);
+    const r = await this.emuPause(device).catch(() => null);
     if (!r || !/OK/.test(r.stdout)) return;
     // Closed while the pause command ran: don't suspend a process that is being ended, whose id Windows may soon
     // give to another program.
     if (device.state === 'stopping') return;
     device.paused = true;
-    device.trimmed = trim; // its memory goes back to Windows, and is taken again on wake (see roomFor)
+    // Its memory goes back to Windows, and is taken again on wake (see roomFor). Only Windows can do that: on macOS and
+    // Linux a frozen phone keeps its memory, which free memory already shows, so counting it again as promised
+    // memory kept a second phone from starting on computers that had room for it.
+    device.trimmed = trim && process.platform === 'win32';
     // A paused emulator still spins one thread (~80% of a core); suspending the process stops it (measured 0%).
     await this.winProcess(device, trim ? ['suspend', 'trim'] : ['suspend']);
-    log('pool', `${device.serial} paused${trim ? ' and memory released' : ''}`);
+    log('pool', `${device.serial} paused${device.trimmed ? ' and memory released' : ''}`);
     this.pinCores();
     this.save();
+  }
+
+  // The emulator's own pause (its virtual processor stops); the process is suspended after it (winProcess).
+  emuPause(device) {
+    return adb(device.serial, ['emu', 'avd', 'pause'], { timeout: 10000 });
   }
 
   // Wake a paused phone and wait until it answers (measured: ~0.2 s after the process resumes).

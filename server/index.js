@@ -135,7 +135,20 @@ function readJson(req, limit = 256 * 1024) {
 function sendFile(res, file, { cache = 'no-cache', download } = {}) {
   fs.stat(file, (err, st) => {
     if (err || !st.isFile()) return json(res, 404, { error: 'Not found' });
-    const headers = { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Content-Length': st.size, 'Cache-Control': cache };
+    // The pages ask again for every script, style and font each time they open ("no-cache"). Without a validator in
+    // the answer, each of those questions downloaded the whole file again (about 390 KB per phone page); now an
+    // unchanged file is answered with "304 Not Modified" and no body.
+    const etag = `W/"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+    const modified = new Date(Math.floor(st.mtimeMs / 1000) * 1000).toUTCString();
+    const req = res.req || {};
+    const inm = req.headers && req.headers['if-none-match'];
+    const ims = req.headers && req.headers['if-modified-since'];
+    const fresh = inm ? inm.split(',').some((t) => t.trim() === etag || t.trim() === '*') : ims ? Date.parse(ims) >= Date.parse(modified) : false;
+    if (fresh && !download) {
+      res.writeHead(304, { ETag: etag, 'Last-Modified': modified, 'Cache-Control': cache });
+      return res.end();
+    }
+    const headers = { 'Content-Type': TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Content-Length': st.size, 'Cache-Control': cache, ETag: etag, 'Last-Modified': modified };
     if (download) headers['Content-Disposition'] = `attachment; filename="${download}"`;
     res.writeHead(200, headers);
     if (res.req && res.req.method === 'HEAD') return res.end();
@@ -265,7 +278,7 @@ async function route(req, res) {
         label: str(a.label, 80),
         username: str(a.username, 200),
         password: str(a.password, 200),
-        extras: (Array.isArray(a.extras) ? a.extras : []).slice(0, 5).filter((x) => x && typeof x === 'object').map((x) => ({ label: str(x.label, 80), value: str(x.value, 200) })),
+        extras: (Array.isArray(a.extras) ? a.extras : []).filter((x) => x && typeof x === 'object' && (x.label || x.value)).slice(0, store.MAX_EXTRAS).map((x) => ({ label: str(x.label, 80), value: str(x.value, 200) })),
       }));
     if (!accounts.length) return json(res, 200, { ok: true, saved: 0 });
     let dir = path.join(os.homedir(), 'Downloads');

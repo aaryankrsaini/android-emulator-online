@@ -3,7 +3,11 @@
 // removed but its keystore keys are kept, so states saved earlier on the same phone still decrypt.
 const fs = require('fs');
 const path = require('path');
-const { adb, shell } = require('./adb');
+const adbModule = require('./adb');
+const { adb } = adbModule;
+// Short commands go through the adb server already running (no adb.exe started for each, 1-5 s of CPU apiece on a
+// busy PC): a switch between saved sign-ins is several of them.
+const shell = (serial, command, { timeout = 10000 } = {}) => adbModule.quickShell(serial, command, timeout);
 
 const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const dirs = (pkg) => [`/data/data/${pkg}`, `/data/user_de/0/${pkg}`];
@@ -31,7 +35,11 @@ async function wipe(serial, pkg, { homeSent = false } = {}) {
 async function save(serial, pkg, file) {
   const rel = dirs(pkg).map((d) => d.slice(1));
   const cmd = `cd / && tar -czf - --exclude=${q(`${rel[0]}/cache`)} --exclude=${q(`${rel[0]}/code_cache`)} ${rel.map(q).join(' ')} 2>/dev/null`;
-  const { stdout } = await adb(serial, ['exec-out', cmd], { encoding: 'buffer', timeout: 120000, maxBuffer: 512 * 1024 * 1024 });
+  // Straight from the adb server (no adb.exe started); adb.exe only if no adb server answers.
+  const stdout = await adbModule.execOut(serial, cmd, 120000).catch((e) => {
+    if (e && e.code === 'ECONNREFUSED') return adb(serial, ['exec-out', cmd], { encoding: 'buffer', timeout: 120000, maxBuffer: 512 * 1024 * 1024 }).then((r) => r.stdout);
+    throw e;
+  });
   if (!stdout || stdout.length < 64 || stdout[0] !== 0x1f) throw new Error('Could not read the app data');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(`${file}.tmp`, stdout);

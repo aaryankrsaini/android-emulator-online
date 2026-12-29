@@ -2,6 +2,8 @@
 const cfg = require('./config');
 const store = require('./store');
 const { adb, shell, screencap } = require('./adb');
+// Short commands while switching accounts go through the adb server already running (see quickShell in adb.js).
+const quickShell = (serial, command, { timeout = 10000 } = {}) => require('./adb').quickShell(serial, command, timeout);
 const { PortMirror } = require('./devports');
 const { ScrcpyStream, MSG } = require('./scrcpy');
 const fs = require('fs');
@@ -718,7 +720,7 @@ class SessionManager {
   async fastIo(session) {
     const serial = session.device.serial;
     if (!session.device.display) {
-      const out = await shell(serial, 'wm size', { timeout: 10000 }).catch(() => '');
+      const out = await quickShell(serial, 'wm size', { timeout: 10000 }).catch(() => '');
       const sizes = out.match(/\d+x\d+/g) || ['720x1600'];
       const [w, h] = sizes[sizes.length - 1].split('x').map(Number);
       session.device.display = { w, h };
@@ -735,7 +737,7 @@ class SessionManager {
       fieldState: a11y ? (n) => a11y.fieldState(n) : undefined,
       async tap(n, ui) {
         const stream = s();
-        if (!stream) return void (await shell(serial, `input tap ${n.x} ${n.y}`, { timeout: 10000 }));
+        if (!stream) return void (await quickShell(serial, `input tap ${n.x} ${n.y}`, { timeout: 10000 }));
         const [w, h] = ui && ui.rotation % 2 ? [H, W] : [W, H];
         stream.touch(0, 0, n.x / w, n.y / h);
         await sleep(55);
@@ -755,7 +757,7 @@ class SessionManager {
       },
       async del(n) {
         const stream = s();
-        if (!stream) return void (await shell(serial, `input keyevent ${Array(Math.max(1, n)).fill(67).join(' ')}`, { timeout: 20000 }));
+        if (!stream) return void (await quickShell(serial, `input keyevent ${Array(Math.max(1, n)).fill(67).join(' ')}`, { timeout: 20000 }));
         for (let i = 0; i < n; i++) {
           stream.press(67);
           await sleep(12);
@@ -764,14 +766,14 @@ class SessionManager {
       },
       async clear() {
         const stream = s();
-        if (!stream) return void (await shell(serial, 'input keycombination 113 29; input keyevent 67', { timeout: 10000 }).catch(() => {}));
+        if (!stream) return void (await quickShell(serial, 'input keycombination 113 29; input keyevent 67', { timeout: 10000 }).catch(() => {}));
         stream.press(29, 0x3000); // Ctrl+A
         stream.press(67); // Delete
         await sleep(30);
       },
       async key(code) {
         const stream = s();
-        if (!stream) return void (await shell(serial, `input keyevent ${code}`, { timeout: 10000 }));
+        if (!stream) return void (await quickShell(serial, `input keyevent ${code}`, { timeout: 10000 }));
         stream.press(code);
         await sleep(60);
       },
@@ -780,7 +782,7 @@ class SessionManager {
         if (!(await keyboardShown(serial))) return;
         const stream = s();
         if (stream) stream.press(4);
-        else await shell(serial, 'input keyevent 4', { timeout: 10000 });
+        else await quickShell(serial, 'input keyevent 4', { timeout: 10000 });
         const t0 = Date.now();
         await sleep(150);
         while (Date.now() - t0 < 1500 && (await keyboardShown(serial))) await sleep(80);
@@ -917,7 +919,7 @@ class SessionManager {
         await appstate.restore(serial, pkg, saved, { homeSent: await homeNow() });
         phase('restored files in', tp);
         const ts = Date.now();
-        await shell(serial, `${grants}; ${startCmd}`, { timeout: 60000 });
+        await quickShell(serial, `${grants}; ${startCmd}`, { timeout: 60000 });
         device.granted.add(pkg);
         phase('app opened in', ts);
         if (!current()) return;
@@ -961,7 +963,7 @@ class SessionManager {
           // nothing to clear either. Saves about 2.3 s (clearing 0.7 s, reopening 1.6 s, measured 2026-12-11).
           const onLogin = !fresh && (await onSignInScreen(serial, pkg, app.loginTexts || [], withIo.a11y).catch(() => false));
           if (fresh || onLogin) {
-            await shell(serial, `settings put secure show_ime_with_hard_keyboard 0; ${grants}`, { timeout: 30000 }).catch(() => {});
+            await quickShell(serial, `settings put secure show_ime_with_hard_keyboard 0; ${grants}`, { timeout: 30000 }).catch(() => {});
             device.granted.add(pkg);
             phase(fresh ? 'app was freshly opened; signing in on it at once' : 'app is already on its sign-in screen; signing in on it at once', tp);
             prepared = Date.now();
@@ -970,16 +972,23 @@ class SessionManager {
           const homeSent = await homeNow();
           if (root && fs.existsSync(baseline)) await appstate.restore(serial, pkg, baseline, { homeSent }); // skips intro screens
           else if (root) await appstate.wipe(serial, pkg, { homeSent });
-          else await shell(serial, `${homeSent ? 'sleep 0.25' : 'input keyevent 3; sleep 0.4'}; am force-stop '${pkg}'; pm clear '${pkg}'`, { timeout: 30000 }); // background first: see appstate.js
+          else await quickShell(serial, `${homeSent ? 'sleep 0.25' : 'input keyevent 3; sleep 0.4'}; am force-stop '${pkg}'; pm clear '${pkg}'`, { timeout: 30000 }); // background first: see appstate.js
           phase('signed out in', tp);
           const ts = Date.now();
-          await shell(serial, `settings put secure show_ime_with_hard_keyboard 0; ${grants}; ${startCmd}`, { timeout: 60000 });
+          await quickShell(serial, `settings put secure show_ime_with_hard_keyboard 0; ${grants}; ${startCmd}`, { timeout: 60000 });
           device.granted.add(pkg);
           phase('app opened in', ts);
           prepared = Date.now();
         },
         launch: () => this.launch(session),
         onStep: step,
+        // A one-time code, a CAPTCHA or a value that isn't saved: the page lets the person use the phone, and the
+        // sign-in carries on once they are past that screen.
+        onPause: (message) => {
+          login.waiting = message || null;
+          if (message) log('session', `${session.id.slice(0, 6)}   waiting for the person on the phone`);
+          report(message ? 'waiting' : 'working', message ? { message } : {});
+        },
         onLoginScreen: async (labels) => {
           if (prepared) {
             phase('sign-in screen appeared', prepared);
@@ -1036,7 +1045,7 @@ class SessionManager {
       finished();
       if (release) release();
       this.rearmHidden(session);
-      if (session.device) shell(serial, 'settings put secure show_ime_with_hard_keyboard 1', { timeout: 10000 }).catch(() => {});
+      if (session.device) quickShell(serial, 'settings put secure show_ime_with_hard_keyboard 1', { timeout: 10000 }).catch(() => {});
     }
   }
 
@@ -1170,7 +1179,7 @@ class SessionManager {
     const sz = session.stream && session.stream.size;
     if (!device || !sz) return () => {};
     const rot = sz.w > sz.h ? 1 : 0;
-    const out = await shell(device.serial, `settings get system user_rotation; settings put system user_rotation ${rot}; wm fixed-to-user-rotation enabled`, { timeout: 10000 }).catch(() => null);
+    const out = await quickShell(device.serial, `settings get system user_rotation; settings put system user_rotation ${rot}; wm fixed-to-user-rotation enabled`, { timeout: 10000 }).catch(() => null);
     if (out === null) return () => {};
     const before = (/^\s*([0-3])/.exec(String(out)) || [])[1] || '0';
     const hold = {};
@@ -1179,7 +1188,7 @@ class SessionManager {
       if (session.rotationHold !== hold) return; // a new screen was picked meanwhile (setDisplay took over)
       session.rotationHold = null;
       if (session.device !== device || session.state === 'ended') return;
-      shell(device.serial, `wm fixed-to-user-rotation default; settings put system user_rotation ${before}`, { timeout: 10000 }).catch(() => {});
+      quickShell(device.serial, `wm fixed-to-user-rotation default; settings put system user_rotation ${before}`, { timeout: 10000 }).catch(() => {});
     };
   }
 

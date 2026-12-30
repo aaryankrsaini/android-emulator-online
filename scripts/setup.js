@@ -262,7 +262,7 @@ async function bootOnce(mode) {
   const display = cfg.emulatorDisplayArgs(mode);
   console.log(`Cold-booting with ${mode.gpu} graphics. The first boot takes a few minutes…`);
   // --force starts from a clean phone (-wipe-data): a first start that was cut off must not carry into the new snapshot.
-  const proc = spawn(cfg.EMULATOR, ['-avd', AVD, '-port', String(PORT), '-no-snapshot-load', '-no-audio', '-no-boot-anim', ...(force ? ['-wipe-data'] : []), ...display], {
+  const proc = spawn(cfg.EMULATOR, ['-avd', AVD, '-port', String(PORT), '-no-snapshot-load', '-no-snapshot-save', '-no-audio', '-no-boot-anim', ...(force ? ['-wipe-data'] : []), ...display], {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });

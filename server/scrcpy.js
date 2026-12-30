@@ -93,11 +93,17 @@ class ScrcpyStream extends EventEmitter {
     while (!this.video && Date.now() < deadline && !this.stopped) {
       const sock = await this.connect().catch(() => null);
       if (sock) {
+        // Never longer than the deadline, and close() can end it: a phone frozen just after the connection opened
+        // used to leave this waiting for good, and the session never started a stream again.
+        this.pending = sock;
         const first = await new Promise((r) => {
-          sock.once('data', r);
-          sock.once('close', () => r(null));
-          sock.once('error', () => r(null));
+          const timer = setTimeout(() => r(null), Math.max(0, deadline - Date.now()));
+          const done = (v) => (clearTimeout(timer), r(v));
+          sock.once('data', done);
+          sock.once('close', () => done(null));
+          sock.once('error', () => done(null));
         });
+        this.pending = null;
         if (first) {
           sock.pause(); // keep whatever follows until the listeners below are attached
           this.video = sock;
@@ -342,6 +348,7 @@ class ScrcpyStream extends EventEmitter {
   close(reason) {
     if (this.stopped) return;
     this.stopped = true;
+    if (this.pending) this.pending.destroy();
     if (this.video) this.video.destroy();
     if (this.control) this.control.destroy();
     if (this.proc && this.proc.exitCode === null) this.proc.kill();

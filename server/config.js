@@ -72,6 +72,26 @@ const PHONES = process.env.HANDSET_AVD
 const SMALL_PC = os.totalmem() < 12 * 1024 ** 3;
 const DEFAULT_KIND = env('DEFAULT_PHONE', SMALL_PC && PHONES.light ? 'light' : 'standard');
 const DEFAULT_PHONE = PHONES[DEFAULT_KIND] ? DEFAULT_KIND : Object.keys(PHONES)[0];
+
+// A low-end PC: 4 processor threads or fewer, or less than 10 GB of memory (an 8 GB laptop reports about 7.8 GB).
+// There the phone, its video encoder, the browser decoding the video and the server all share very little, so these
+// defaults change (each can still be set on its own, and LOW_END_PC=0 or 1 overrides the detection):
+//   video: 720 px long edge (instead of 1024), 30 frames a second (instead of 60), 4 Mbit/s (instead of 8). The phone
+//   encodes the video in software, so this is about a quarter of the pixels a second to encode and decode;
+//   spares: only of the kind used last, with only the most recently used app installed in advance (installing an
+//   80 MB app took 13-16 s of CPU even on a 6-core PC);
+//   a phone whose tab is in the background is paused after 20 s instead of 60 s.
+// Processor threads. os.cpus() is empty on some Linux and ARM systems; that is not a 1-thread PC.
+const THREADS = (os.availableParallelism && os.availableParallelism()) || os.cpus().length || 4;
+const LOW_END_AUTO = THREADS <= 4 || os.totalmem() < 10 * 1024 ** 3;
+const LOW_END = env('LOW_END_PC', '') === '' ? LOW_END_AUTO : bool('LOW_END_PC', false);
+const lowEnd = (normal, low) => (LOW_END ? low : normal);
+
+// The video's long edge: the most the stream may use, and the least it is lowered to for a small window. The least
+// never goes above the most: VIDEO_MAX_SIZE=480 used to be ignored (every stream stayed at 640), so lowering it on a
+// slow PC did nothing.
+const VIDEO_MAX = num('VIDEO_MAX_SIZE', lowEnd(1024, 720));
+const VIDEO_MIN = Math.min(num('VIDEO_MIN_SIZE', lowEnd(640, 480)), VIDEO_MAX);
 const phoneKind = (kind) => (PHONES[kind] ? kind : DEFAULT_PHONE);
 
 function emulatorDisplayArgs(mode = emulatorMode) {
@@ -87,6 +107,10 @@ module.exports = {
   DATA,
   APPS_DIR: path.join(DATA, 'apps'),
   PUBLIC_DIR: path.join(ROOT, 'public'),
+
+  // true on a low-end PC (see LOW_END_AUTO above): lighter defaults for video and spare phones.
+  LOW_END,
+  THREADS,
 
   PORT: num('PORT', 3000),
   // Only this PC can open it (127.0.0.1). It used to listen on every network the PC is on, so anyone on the same
@@ -128,13 +152,13 @@ module.exports = {
   FREEZE_SPARE: bool('FREEZE_SPARE', true),
   // Besides the WARM_DEVICES spares of the kind used last, one frozen spare of every other kind (Standard, Light),
   // so switching kinds is as fast as staying on one instead of starting a phone from scratch (38 s on a 6-core PC).
-  SPARE_EVERY_KIND: bool('SPARE_EVERY_KIND', true),
+  SPARE_EVERY_KIND: bool('SPARE_EVERY_KIND', lowEnd(true, false)),
   // Spares get the most recently used apps installed before they are frozen, so opening one of those skips the
   // install (13-16 s for an 80 MB app on a busy 6-core PC). 0 = off.
-  PREINSTALL_APPS: num('PREINSTALL_APPS', 3),
+  PREINSTALL_APPS: num('PREINSTALL_APPS', lowEnd(3, 1)),
   // While its tab is in the background, a phone keeps running and streaming this long, so switching back is
   // instant; then it is paused (0% CPU) until the visitor returns. A closed tab pauses it after 3 s.
-  PAUSE_HIDDEN_SECONDS: num('PAUSE_HIDDEN_SECONDS', 60),
+  PAUSE_HIDDEN_SECONDS: num('PAUSE_HIDDEN_SECONDS', lowEnd(60, 20)),
   // Switch off apps visitors' apps don't need (YouTube, Gmail, Maps…) on every phone to cut background load.
   STRIP_EXTRAS: bool('STRIP_EXTRAS', true),
   // With 2+ phones busy, give each its own share of CPU cores so they don't interrupt each other.
@@ -158,14 +182,17 @@ module.exports = {
   // put its tab to sleep). 0 = until it is ended.
   DEV_IDLE_MINUTES: num('DEV_IDLE_MINUTES', 120),
   MAX_SESSIONS_PER_IP: num('MAX_SESSIONS_PER_IP', 2),
+  // Behind a reverse proxy: visitors are told apart by the address it adds. Read like every setting (it was only read
+  // from the environment, so data/settings.json could not set it).
+  TRUST_PROXY: bool('TRUST_PROXY', false),
   MAX_UPLOAD_MB: num('MAX_UPLOAD_MB', 1024),
 
   // Video stream. Each browser asks for the size it actually displays; these are the bounds (long edge, px).
   // Measured on a 6-core i5 with software rendering, while scrolling: 720 -> 43 fps, 1024 -> 37 fps, 1600 -> 21 fps.
-  MAX_SIZE: num('VIDEO_MAX_SIZE', 1024),
-  MIN_SIZE: num('VIDEO_MIN_SIZE', 640),
-  VIDEO_BITRATE: num('VIDEO_BITRATE', 8000000),
-  MAX_FPS: num('VIDEO_MAX_FPS', 60),
+  MAX_SIZE: VIDEO_MAX,
+  MIN_SIZE: VIDEO_MIN,
+  VIDEO_BITRATE: num('VIDEO_BITRATE', lowEnd(8000000, 4000000)),
+  MAX_FPS: num('VIDEO_MAX_FPS', lowEnd(60, 30)),
 
   // Grant every runtime permission at install. Off by default so permission prompts appear like on a real phone.
   GRANT_PERMISSIONS: bool('GRANT_PERMISSIONS', false),

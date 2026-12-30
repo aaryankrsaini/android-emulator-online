@@ -6,7 +6,10 @@
 // Speed: taps and typing go through the already-open scrcpy control channel (`io`), waits end as soon as the
 // screen stops changing, and the on-screen keyboard is switched off so every field on a screen is filled from
 // a single read of the screen (reading the screen is the slow part, about 2 s).
-const { shell } = require('./adb');
+const adbModule = require('./adb');
+// Every command here is short (a key, a tap, a screen read): through the adb server already running, not a new
+// adb.exe for each, which took 1-5 s of CPU apiece on a busy PC. Looked up at each call, so stand-ins can replace it.
+const shell = (serial, command, { timeout = 10000 } = {}) => adbModule.quickShell(serial, command, timeout);
 const { sleep } = require('./util');
 
 const SYSTEM_PACKAGES = /^(android|com\.android\.settings|com\.android\.permissioncontroller|com\.google\.android\.permissioncontroller|com\.android\.systemui)$/;
@@ -82,9 +85,14 @@ const BROWSERS = /^(com\.android\.chrome|com\.chrome\.(beta|dev|canary)|org\.chr
 const cleanText = (s) => String(s || '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 const digitsOnly = (s) => String(s || '').replace(/\D+/g, '');
 
+// One pattern per attribute name, made once: building them anew for every attribute of every node cost about a
+// quarter of each screen read, which runs up to 10 times a second while signing in.
+const ATTR_RE = new Map();
+const attrRe = (a) => ATTR_RE.get(a) || (ATTR_RE.set(a, new RegExp(`\\s${a}="([^"]*)"`)), ATTR_RE.get(a));
+
 function parseNodes(xml) {
   const attr = (n, a) => {
-    const m = n.match(new RegExp(`\\s${a}="([^"]*)"`));
+    const m = n.match(attrRe(a));
     // One pass, so "&amp;quot;" stays "&quot;" and numeric entities (line breaks, apostrophes) are read too.
     return m
       ? m[1].replace(/&(#x[0-9a-f]+|#\d+|amp|quot|apos|lt|gt);/gi, (all, e) => {
@@ -150,6 +158,7 @@ function parseNodes(xml) {
       scrollable: attr(raw, 'scrollable') === 'true',
       enabled: attr(raw, 'enabled') !== 'false',
       password: attr(raw, 'password') === 'true',
+      focused: attr(raw, 'focused') === 'true',
       nativeEditable,
       editable: nativeEditable,
       customInput: false,
@@ -316,8 +325,11 @@ async function keyboardShown(serial) {
 const permCache = new Map();
 // Grants every runtime permission the app requests and exempts it from battery optimisation (one shell call
 // after the first time), so no permission pop-ups slow the sign-in down.
-async function grantEverything(serial, pkg) {
-  let perms = permCache.get(pkg);
+// `upload`: the uploaded app's id. A new upload of the same app can ask for more permissions, so the list is kept per
+// upload, not per package name (it used to be kept until the server restarted).
+async function grantEverything(serial, pkg, upload = '') {
+  const key = `${pkg}|${upload}`;
+  let perms = permCache.get(key);
   if (!perms) {
     const dump = await shell(serial, `dumpsys package ${shellQuote(pkg)}`, { timeout: 20000 }).catch(() => '');
     perms = new Set();
@@ -336,7 +348,7 @@ async function grantEverything(serial, pkg) {
     perms = [...perms].filter((p) => /^[\w.]+$/.test(p));
     // Remember the list only when the phone really answered with this app's details. A failed or timed-out read
     // gives an empty list; keeping that would mean this app's permissions are never granted until a restart.
-    if (/Package \[|Packages:/.test(dump)) permCache.set(pkg, perms);
+    if (/Package \[|Packages:/.test(dump)) permCache.set(key, perms);
   }
   return [...perms.map((p) => `pm grant ${pkg} ${p} 2>/dev/null`), `dumpsys deviceidle whitelist +${pkg} >/dev/null 2>&1`].join('; ');
 }
@@ -437,6 +449,17 @@ const signInFields = (ui) =>
 
 // After pressing the sign-in button, how long to wait for the app's answer while its form stays on screen.
 const ANSWER_WAIT_MS = 25000;
+// How long a sign-in waits for the person to type a one-time code, solve a CAPTCHA or type a value that isn't saved.
+const PERSON_WAIT_MS = 5 * 60000;
+// A screen that asks to prove the visitor is human. Never filled or pressed: the person solves it on the phone.
+const CAPTCHA = /\bre-?captcha\b|\bcaptcha\b|\bh-?captcha\b|i['’]?m not a robot|\bnot a robot\b|verify (?:that )?you(?:['’]re| are) (?:a )?human|are you (?:a )?human|human verification|enter the (?:characters|text|letters|word|code) (?:shown|in the (?:image|picture)|you see|above|below)|type the (?:characters|text|letters) (?:shown|you see|in the (?:image|picture))/i;
+const isCaptcha = (n) => CAPTCHA.test(`${n.label} ${n.hint} ${n.rawDesc || ''} ${n.id}`);
+// Pop-ups in front of the app that are not about signing in (an update, a rating, what's new): closed with their own
+// "Later" button. Before, the sign-in waited 30 s and gave up on them.
+const NAG = /\bupdate (?:available|now|the app|is available)|new version|rate (?:us|this app|the app|our app)|enjoying\b|what['’]s new|turn on notifications|enable notifications/i;
+const DISMISS = /^(later|not now|maybe later|remind me later|no,? thanks|skip|close|dismiss|cancel|no)$/i;
+// A loading screen: a spinner, or nothing with any text yet.
+const LOADING_CLASS = /ProgressBar|Spinner|CircularProgress|Shimmer|Loading/i;
 
 function findButton(ui, re, below = -1) {
   const matches = ui.nodes.filter((n) => pressable(n) && !n.editable && re.test(n.clean) && n.y > below);
@@ -575,7 +598,7 @@ async function looksSignedOut(serial, pkg, loginTexts = [], a11y = null) {
  * @param {() => boolean} o.cancelled
  * @returns {Promise<{ok:boolean, message:string}>}
  */
-async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLoginScreen, cancelled }) {
+async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLoginScreen, onPause, cancelled }) {
   io = io || adbIo(serial);
   const st = {
     pi: 0,
@@ -690,7 +713,8 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       await io.text(value);
       return { ok: true };
     }
-    if (io.setText && (await io.setText(field, value).then(() => true, () => false))) return { ok: true };
+    // The helper's fill reads the box back itself and fails if it did not take, so this value is already checked.
+    if (io.setText && (await io.setText(field, value).then(() => true, () => false))) return { ok: true, checked: true };
     // Focus it through the helper when possible (found by its order, so a sliding keyboard can't make us miss),
     // otherwise close the keyboard and tap where the screen read says it is.
     const state = await focusField(field, from);
@@ -799,8 +823,11 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
   };
   // The app's answer: error text that was not on its sign-in form before we pressed the button (so a help line
   // such as "Unable to sign in?" is not taken for one).
+  // The most telling one: a dialog's message rather than its title ("Invalid email or password" over "Login failed").
   const newError = (ui) =>
-    ui.nodes.find((n) => !n.editable && n.label.length > 5 && n.label.length < 200 && ERROR_TEXT.test(n.label) && !loginLabels.has(n.label) && !(st.screen.before && st.screen.before.has(n.label)));
+    ui.nodes
+      .filter((n) => !n.editable && n.label.length > 5 && n.label.length < 200 && ERROR_TEXT.test(n.label) && !loginLabels.has(n.label) && !(st.screen.before && st.screen.before.has(n.label)))
+      .sort((a, b) => (/:id\/message$/.test(b.id) ? 1000 : 0) + b.label.length - ((/:id\/message$/.test(a.id) ? 1000 : 0) + a.label.length))[0];
   const submitButton = (ui, y = -1) =>
     findButton(ui, SUBMIT, y) ||
     findButton(ui, SUBMIT) ||
@@ -826,7 +853,47 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
     return { what: /\b(otp|one[- ]?time|verification|code)\b/i.test(about(field)) ? 'code' : field.password ? 'password' : 'field', field };
   };
   // Stop and leave that step to the person: its box selected, ready to type in. Not a finished sign-in (nothing saved).
+  // With onPause (the phone page), the sign-in waits for the person instead of ending: they type the code or solve
+  // the CAPTCHA on the phone, and it carries on, so it is still checked and saved for next time. Returns null when
+  // they did, so the caller looks at the screen again; a result to return when they did not in time.
+  const waitForPerson = async (what, ui, field) => {
+    if (!onPause) return null;
+    if (field) await press(field, ui).catch(() => {});
+    const button = (submitButton(ui) || {}).clean;
+    const message =
+      what === 'captcha'
+        ? `Solve the CAPTCHA on the phone${button ? `, then press “${button}”` : ''}. Signing in carries on after.`
+        : what === 'code'
+          ? 'Type the one-time code (OTP) on the phone and send it. Signing in carries on after.'
+          : `Type the ${what === 'password' ? 'password' : field && (field.hint || field.label) ? `“${field.hint || field.label}”` : 'next value'} on the phone and continue. Signing in carries on after.`;
+    onPause(message);
+    const asking = (u) => (what === 'captcha' ? u.nodes.some(isCaptcha) : Boolean(askedFor(u, signInFields(u))) || (field && signInFields(u).some((n) => n.bounds === field.bounds && n.hint === field.hint)));
+    const t0 = Date.now();
+    let gone = 0;
+    try {
+      while (Date.now() - t0 < PERSON_WAIT_MS) {
+        check();
+        await sleep(600);
+        const now = await read();
+        if (!now) continue;
+        // Gone for two looks in a row: not a screen redrawn while they type.
+        gone = asking(now) ? 0 : gone + 1;
+        if (gone >= 2) {
+          prefetched = now;
+          st.screen = { typed: [], submitted: true, submittedAt: Date.now(), switched: false, custom: st.screen.custom, before: new Set(ui.nodes.map((n) => n.label).filter(Boolean)) };
+          st.done = allUsed();
+          st.clearReads = 0;
+          return null;
+        }
+      }
+    } finally {
+      onPause(null);
+    }
+    return { ok: false, handOver: true, message: 'Waited 5 minutes for you on the phone. Finish signing in there.' };
+  };
   const handOver = async (ask, ui) => {
+    const waited = await waitForPerson(ask.what, ui, ask.field);
+    if (waited || onPause) return waited;
     if (ask.field) await press(ask.field, ui).catch(() => {});
     const done = st.lastForm ? 'Sent the saved details.' : 'Filled in the saved details.';
     const name = ask.field && (ask.field.hint || ask.field.label);
@@ -896,14 +963,25 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       continue;
     }
 
-    const inputs = signInFields(ui);
+    // A CAPTCHA box is not part of the form we fill: the person solves it (see below).
+    const captchaBox = signInFields(ui).find(isCaptcha) || null;
+    const inputs = signInFields(ui).filter((n) => !isCaptcha(n));
     const keypad = findKeypad(ui);
+    // A screen that is only a "prove you're human" check (a checkbox or a picture puzzle, often a web page): the
+    // person solves it and the sign-in carries on. Never pressed for them.
+    if (!inputs.length && ui.nodes.some(isCaptcha)) {
+      onStep('Waiting for you to solve the CAPTCHA');
+      const waited = await waitForPerson('captcha', ui, captchaBox);
+      if (waited) return waited;
+      if (!onPause) return { ok: false, handOver: true, message: 'The app asks to prove you are not a robot (a CAPTCHA). Solve it on the phone, then sign in.' };
+      continue;
+    }
     if (inputs.length) {
       st.clearReads = 0;
       st.idleSince = 0;
       if (st.lastForm && (st.screen.submitted || st.done)) {
         const ask = askedFor(ui, inputs);
-        if (ask && !newError(ui)) return handOver(ask, ui);
+        if (ask && !newError(ui)) { const waited = await handOver(ask, ui); if (waited) return waited; continue; }
       }
       // Still the screen we just submitted? Then the values we typed are still in its fields, unless it now also
       // asks for something we still have a value for (a two-step sign-in that keeps the email on screen).
@@ -928,7 +1006,7 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
             return { ok: false, message: said ? `${base} The app says: “${said.label}”` : `${base} The app gave no answer. Check the saved details, or finish on the phone.` };
           }
           onStep('Waiting for the app');
-          await (io.a11y ? sleep(200) : io.settle(300, 1500)); // look again every ~0.35 s: the answer is seen at once
+          await (io.a11y ? sleep(110) : io.settle(300, 1500)); // look again every ~0.25 s: the answer is seen at once
           continue;
         }
         resetScreen();
@@ -1005,7 +1083,7 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
           st.typedPlain.push(value.value);
         }
         st.screen.typed.push({ value: value.value, secret: target.password, digits: entered.digits || '' });
-        filled.push({ index, value: value.value, password: target.password, label: value.label, digits: entered.digits || '', customInput: target.customInput });
+        filled.push({ index, value: value.value, password: target.password, label: value.label, digits: entered.digits || '', customInput: target.customInput, checked: Boolean(entered.checked) });
         typedNow++;
       }
 
@@ -1019,7 +1097,9 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       // length). Nothing is sent unless every value is confirmed: a wrong value sent is a failed sign-in on the
       // app's real server, and apps lock accounts after a few.
       let current = ui;
-      let verified = !filled.length;
+      // Every value went in through the helper, which read each box back already: no second look needed before the
+      // button is pressed (it is found by its label, not where it was). Saves a screen read per form.
+      let verified = !filled.length || (Boolean(io.click) && filled.every((f) => f.checked));
       let changed = false;
       const matchesValue = (n, f) => {
         if (!n) return false;
@@ -1030,11 +1110,11 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
         if (f.customInput && f.digits && n.text === '') return true;
         return false;
       };
-      for (let attempt = 0; filled.length && attempt < 3; attempt++) {
+      for (let attempt = 0; filled.length && !verified && attempt < 3; attempt++) {
         if (!io.a11y) await io.hideKeyboard();
         const back = await read();
         if (!back) break;
-        const now = signInFields(back);
+        const now = signInFields(back).filter((n) => !isCaptcha(n)); // as inputs: without a CAPTCHA box
         if (now.length !== inputs.length) {
           changed = true; // the screen changed under us: look at it afresh
           break;
@@ -1080,7 +1160,7 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       if (!st.screen.typed.length) {
         const target = inputs.find((n) => n.text === '');
         if (target && (st.pi || st.si) && (target.password || AUTH_STEP_FIELD.test(`${target.hint} ${target.label} ${fieldName(target)}`))) {
-          return handOver({ what: /\b(otp|one[- ]?time|verification|code)\b/i.test(`${target.hint} ${target.label}`) ? 'code' : target.password ? 'password' : 'field', field: target }, current);
+          { const waited = await handOver({ what: /\b(otp|one[- ]?time|verification|code)\b/i.test(`${target.hint} ${target.label}`) ? 'code' : target.password ? 'password' : 'field', field: target }, current); if (waited) return waited; continue; }
         }
         const what = !target ? 'details that are already filled in' : target.password ? 'a password' : `“${target.hint || 'a value'}”`;
         return { ok: false, message: `The app asks for ${what}, but this account has no more saved values for that kind of field.` };
@@ -1088,8 +1168,9 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
 
       // A password box this account has no saved value for: never send the form without it (that is a failed attempt
       // on the app's real server). The person types it.
-      const noPassword = st.si >= secret.length && signInFields(current).find((n) => n.password && n.text === '');
-      if (noPassword) return handOver({ what: 'password', field: noPassword }, current);
+      const justFilled = new Set(filled.map((f) => inputs[f.index].bounds)); // empty in a read from before they were filled
+      const noPassword = st.si >= secret.length && signInFields(current).find((n) => n.password && n.text === '' && !justFilled.has(n.bounds));
+      if (noPassword) { const waited = await handOver({ what: 'password', field: noPassword }, current); if (waited) return waited; continue; }
 
       // Press the app's button (positions from a keyboard-free read). Enter only right after a password, when the
       // form has no recognisable button: anywhere else Enter can send a message or submit something else.
@@ -1106,6 +1187,16 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       const lastTyped = st.screen.typed[st.screen.typed.length - 1];
       if (!button && !(lastTyped && lastTyped.secret)) {
         return { ok: false, message: 'Filled in the details, but could not find the button to continue. Press it on the phone.' };
+      }
+      // The form also has a CAPTCHA: everything else is filled in, and the person solves it and presses the button.
+      // Pressing it without the CAPTCHA would be a failed sign-in on the app's server (apps lock accounts after a few).
+      if (captchaBox || current.nodes.some(isCaptcha)) {
+        rememberSent(current, signInFields(current));
+        onStep('Waiting for you to solve the CAPTCHA');
+        const waited = await waitForPerson('captcha', current, captchaBox);
+        if (waited) return waited;
+        if (!onPause) return { ok: false, handOver: true, message: 'Filled in the saved details. The app also asks for a CAPTCHA: solve it on the phone, then press its sign-in button.' };
+        continue;
       }
       onStep(allUsed() ? 'Signing in' : 'Continuing');
       if (typedNow && !io.setText) await sleep(120); // let the app register the last keystrokes
@@ -1126,7 +1217,7 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
     const keypadKind = keypad ? looksLikeKeypadAuth(ui) : null;
     if (keypad && st.done && keypadKind) {
       const ask = askedFor(ui, []);
-      if (ask) return handOver(ask, ui);
+      if (ask) { const waited = await handOver(ask, ui); if (waited) return waited; continue; }
       // Still sitting on a keypad-only auth screen (e.g. wrong MPIN): wait or report instead of counting 0..9 as signed in.
       const said = newError(ui);
       if (said) return { ok: false, message: `Still on the sign-in screen. The app says: “${said.label}”` };
@@ -1176,12 +1267,41 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
     if (st.done) {
       // A code screen with boxes the app draws itself: the person types the code (not "signed in").
       const ask = askedFor(ui, []);
-      if (ask) return handOver(ask, ui);
+      if (ask) { const waited = await handOver(ask, ui); if (waited) return waited; continue; }
+      // An error pop-up ("Invalid email or password", OK) also has no text boxes: it is not a signed-in app.
+      const said = newError(ui);
+      if (said) return { ok: false, message: `Still on the sign-in screen. The app says: “${said.label}”` };
       // Make sure the form is really gone, not just behind a loading screen. A screen with real content counts at
-      // once; a sparse one (maybe a loader) must stay for three quick looks (~1 s) with the fast reader.
-      if (++st.clearReads >= (io.a11y ? 3 : 2) || ui.nodes.filter((n) => n.label).length >= 4) return { ok: true, message: '' };
-      await (io.a11y ? sleep(250) : io.settle(400, 1500));
+      // once; a sparse one must stay for three quick looks (~1 s) with the fast reader. A loading screen (a spinner,
+      // or nothing with text yet) is waited out: it used to count after three looks, so a wrong password whose error
+      // came after a 2-second spinner was reported as signed in.
+      const labeled = ui.nodes.filter((n) => n.label).length;
+      const loading = !labeled || ui.nodes.some((n) => LOADING_CLASS.test(n.cls) || /\bloading\b|please wait|signing (?:you )?in|logging (?:you )?in/i.test(n.label));
+      if (labeled >= 4 && !ui.nodes.some((n) => LOADING_CLASS.test(n.cls))) return { ok: true, message: '' };
+      if (loading) {
+        st.clearReads = 0;
+        if (!st.loadingSince) st.loadingSince = Date.now();
+        if (Date.now() - st.loadingSince > ANSWER_WAIT_MS) return { ok: true, message: 'Signed in, but the app is still loading.' };
+        onStep('Waiting for the app');
+        await (io.a11y ? sleep(150) : io.settle(400, 1500));
+        continue;
+      }
+      st.loadingSince = 0;
+      if (++st.clearReads >= (io.a11y ? 3 : 2)) return { ok: true, message: '' };
+      await (io.a11y ? sleep(150) : io.settle(400, 1500));
       continue;
+    }
+    // An update, rating or "what's new" pop-up in front of the app: closed with its own Later / Not now.
+    if (ui.nodes.some((n) => !n.editable && NAG.test(n.label)) && (st.dismissed || 0) < 3) {
+      const later = findButton(ui, DISMISS) || findByText(ui, DISMISS, /^$/);
+      if (later) {
+        st.dismissed = (st.dismissed || 0) + 1;
+        st.idleSince = 0;
+        onStep(`Tapping “${later.clean}”`);
+        await press(later, ui);
+        prefetched = await waitAfterTap(ui, { maxMs: 1200 });
+        continue;
+      }
     }
     // The way into the sign-in comes first: on a welcome screen with a big "Get started" and a small "I already
     // have an account", the small one is the sign-in.

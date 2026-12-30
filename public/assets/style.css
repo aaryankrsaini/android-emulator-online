@@ -780,6 +780,9 @@ body.player:not(.embed) .stage { flex: none; height: calc(100vh - 64px); height:
 .screen.has-frame .overlay.watch { background: rgba(0, 0, 0, 0.08); backdrop-filter: none; -webkit-backdrop-filter: none; align-items: end; }
 .overlay.watch .overlay-inner { background: rgba(18, 19, 23, 0.95); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.13); padding: 16px 20px 18px; border-radius: 16px; margin-bottom: 9%; max-width: 86%; gap: 6px; }
 .overlay.watch #ovIcon { display: none; }
+/* Paused for the person: the phone under it takes taps; only the note itself is clickable. */
+.overlay.watch.pass { pointer-events: none; background: transparent; }
+.overlay.watch.pass .overlay-inner { pointer-events: auto; }
 .overlay.watch .overlay-title { font-size: 16px; }
 .overlay.watch .overlay-sub { font-size: 13px; }
 .overlay.watch .overlay-bar { margin-top: 6px; }

@@ -47,8 +47,19 @@ const MODES = {
 };
 // --ram=<MB> and --cores=<n>: the phone's memory and CPU cores. Default 3 GB and 3 cores: measured against 4 GB and
 // 4 cores (6-core PC, software drawing), app start was the same, scrolling slightly smoother, ~0.9 GB less RAM.
-const RAM_MB = Number((args.find((a) => a.startsWith('--ram=')) || '').slice(6)) || 3072;
-const CORES = Number((args.find((a) => a.startsWith('--cores=')) || '').slice(8)) || 3;
+// Rebuilding a profile that exists (--force) keeps its own memory and cores unless given: a Light phone (2 GB) was
+// rebuilt with the Standard phone's 3 GB. A PC with fewer than 4 processor threads gets 2 cores, leaving one for the
+// video encoder, the browser and the server (it got 3 virtual cores on 2 threads).
+function existingSetting(key) {
+  try {
+    const line = fs.readFileSync(path.join(avdDir, 'config.ini'), 'utf8').split(/\r?\n/).find((l) => l.startsWith(`${key}=`));
+    return line ? Number(line.slice(key.length + 1)) || 0 : 0;
+  } catch {
+    return 0;
+  }
+}
+const RAM_MB = Number((args.find((a) => a.startsWith('--ram=')) || '').slice(6)) || existingSetting('hw.ramSize') || 3072;
+const CORES = Number((args.find((a) => a.startsWith('--cores=')) || '').slice(8)) || existingSetting('hw.cpu.ncore') || Math.min(3, Math.max(2, cfg.THREADS - 1));
 const API_LEVEL = Number((args.find((a) => a.startsWith('--api=')) || '').slice(6)) || 0;
 const IMAGE_TAG = (args.find((a) => a.startsWith('--tag=')) || '').slice(6);
 // --as=<kind>: offer this profile as a kind of phone visitors can choose, e.g. --as=light (data/emulator.json "phones").
@@ -165,7 +176,11 @@ function pickSystemImage() {
     }
   }
   const rank = (t) => (t === 'google_apis' ? 3 : t === 'google_apis_playstore' ? 2 : t === 'default' ? 1 : 0);
-  found.sort((a, b) => b.level - a.level || rank(b.tag) - rank(a.tag));
+  // Without --api or --tag: the image setup downloads (Android 15, Google APIs) comes first, then the newest. A Play
+  // Store image only when asked for with --tag: it has no adb root, which saved sign-ins and the Light phone need.
+  const preferred = (f) => (!API_LEVEL && !IMAGE_TAG && f.level === 35 && f.tag === 'google_apis' ? 1 : 0);
+  found.sort((a, b) => preferred(b) - preferred(a) || b.level - a.level || rank(b.tag) - rank(a.tag));
+  if (!IMAGE_TAG) found.splice(0, found.length, ...found.filter((f) => f.tag !== 'google_apis_playstore'));
   // --api=<level>: a specific Android version (e.g. 34 for Android 14); default: the newest.
   // --tag=<image type>: e.g. google_atd, Google's slim test image (no status bar, navigation bar or bundled apps).
   return found.find((f) => f.level >= 30 && (IMAGE_TAG ? f.tag === IMAGE_TAG : rank(f.tag) > 0) && (!API_LEVEL || f.level === API_LEVEL)) || null;
@@ -204,7 +219,8 @@ function writeAvd(img, mode) {
     'hw.lcd.depth': '32',
     'hw.lcd.height': String(mode.lcd.h),
     'hw.lcd.width': String(mode.lcd.w),
-    'hw.lcd.vsync': '60',
+    // On a low-end PC the video is 30 frames a second (config.js), so drawing the screen 60 times a second only cost CPU.
+    'hw.lcd.vsync': cfg.LOW_END ? '30' : '60',
     'hw.mainKeys': 'no',
     'hw.ramSize': String(RAM_MB),
     'hw.screen': 'multi-touch',
@@ -245,7 +261,8 @@ let armImage = false;
 async function bootOnce(mode) {
   const display = cfg.emulatorDisplayArgs(mode);
   console.log(`Cold-booting with ${mode.gpu} graphics. The first boot takes a few minutes…`);
-  const proc = spawn(cfg.EMULATOR, ['-avd', AVD, '-port', String(PORT), '-no-snapshot-load', '-no-audio', '-no-boot-anim', ...display], {
+  // --force starts from a clean phone (-wipe-data): a first start that was cut off must not carry into the new snapshot.
+  const proc = spawn(cfg.EMULATOR, ['-avd', AVD, '-port', String(PORT), '-no-snapshot-load', '-no-audio', '-no-boot-anim', ...(force ? ['-wipe-data'] : []), ...display], {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -425,7 +442,8 @@ async function main() {
     }
     return;
   }
-  let img = imageFromConfig() || pickSystemImage();
+  // --api or --tag asks for another image: the profile's current one must not win over it.
+  let img = (IMAGE_TAG || API_LEVEL ? null : imageFromConfig()) || pickSystemImage();
   if (!img) {
     const { standard } = await sdkDownload.fetchAll(cfg.SDK, sdkDownload.missing(cfg.SDK, { light: false }));
     await standard;
@@ -499,7 +517,9 @@ async function main() {
     if (AS_KIND !== 'standard' && !phones.standard && current.avd && current.avd !== AVD && current.avd !== phones.light) phones.standard = current.avd;
     phones[AS_KIND] = AVD;
   }
-  else if (!noSwitch && Object.keys(phones).length) phones.standard = AVD;
+  // Not when this profile is already listed as another kind: rebuilding the Light phone (the default under 12 GB)
+  // with --force made it the Standard phone too, and the real Standard phone was gone from the Phone menu.
+  else if (!noSwitch && Object.keys(phones).length && !Object.entries(phones).some(([kind, avd]) => avd === AVD && kind !== 'standard')) phones.standard = AVD;
   const next = noSwitch ? { ...current } : { ...current, avd: AVD, gpu: chosen.gpu, window: chosen.window, features: chosen.features, lcd: chosen.lcd };
   if (Object.keys(phones).length) next.phones = phones;
   fs.mkdirSync(path.dirname(cfg.EMULATOR_FILE), { recursive: true });

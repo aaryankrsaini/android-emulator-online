@@ -74,7 +74,7 @@ function reverse(serial, command, { port = 5037, timeoutMs = 5000 } = {}) {
     const finish = () => {
       const text = buf.toString();
       const fail = /FAIL[0-9a-f]{4}([\s\S]*)/i.exec(text);
-      if (fail) return done(new Error(fail[1].trim() || 'adb refused'));
+      if (fail) return done(Object.assign(new Error(fail[1].trim() || 'adb refused'), { refused: true }));
       if (!text.startsWith('OKAY')) return done(new Error('adb closed the connection'));
       done(null, text.replace(/^(OKAY)+/, '').replace(/^[0-9a-f]{4}/i, ''));
     };
@@ -93,6 +93,60 @@ function reverse(serial, command, { port = 5037, timeoutMs = 5000 } = {}) {
   });
 }
 
+// The phones adb sees ("emulator-5620\tdevice" lines, like `adb devices` prints), asked of the adb server already
+// running on this PC instead of starting adb.exe. The pool asks every 2.5 s, and starting adb.exe each time took
+// 1-5 s of CPU on a busy PC (see execOut); this answers in about a millisecond. If no adb server is running, the
+// caller starts one with `adb devices`.
+function devices({ port = 5037, timeoutMs = 5000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, '127.0.0.1');
+    let buf = Buffer.alloc(0);
+    let settled = false;
+    const done = (err, text) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      if (err) reject(err);
+      else resolve(text);
+    };
+    // The answer: OKAY, then the list's length in 4 hex digits, then the list. Or FAIL, a length and the reason.
+    const parse = () => {
+      if (buf.length < 8) return false;
+      const status = buf.subarray(0, 4).toString();
+      const len = parseInt(buf.subarray(4, 8).toString(), 16);
+      if (!Number.isFinite(len)) return done(new Error('adb sent an unreadable answer')), true;
+      if (buf.length < 8 + len) return false;
+      const text = buf.subarray(8, 8 + len).toString();
+      if (status !== 'OKAY') done(new Error(`adb: ${text || status}`));
+      else done(null, text);
+      return true;
+    };
+    sock.setTimeout(timeoutMs, () => done(new Error('adb did not answer')));
+    sock.on('error', done);
+    sock.on('connect', () => sock.write('000chost:devices'));
+    sock.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      parse();
+    });
+    sock.on('end', () => parse() || done(new Error('adb closed the connection')));
+    sock.on('close', () => done(new Error('adb closed the connection')));
+  });
+}
+
+// A short command on the phone, for the loops that ask again every 100-300 ms (has it started, is it awake, is it
+// online): through the adb server already running, instead of starting adb.exe for every look (a boot was 40-160
+// launches). Only if no adb server answers at all is adb.exe used, which also starts one. A phone that is not ready
+// yet is an error, as with shell().
+async function quickShell(serial, command, timeoutMs = 5000) {
+  // Through module.exports, so whatever stands in for these (the tests' stand-in phone) is used here too.
+  try {
+    return (await module.exports.execOut(serial, command, timeoutMs)).toString('utf8');
+  } catch (e) {
+    if (e && e.code === 'ECONNREFUSED') return module.exports.shell(serial, command, { timeout: timeoutMs });
+    throw e;
+  }
+}
+
 async function screencap(serial) {
   try {
     const png = await execOut(serial, 'screencap -p');
@@ -102,4 +156,4 @@ async function screencap(serial) {
   return stdout;
 }
 
-module.exports = { adb, shell, screencap, reverse };
+module.exports = { adb, shell, quickShell, screencap, reverse, execOut, devices };

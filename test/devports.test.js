@@ -57,7 +57,7 @@ function phone() {
     if (cmd === 'list-forward') return [...on].map(([from, to]) => `host-1 tcp:${from} tcp:${to}\n`).join('');
     let m = /^forward:norebind:tcp:(\d+);tcp:(\d+)$/.exec(cmd);
     if (m) {
-      if (on.has(+m[1])) throw new Error('cannot rebind existing socket');
+      if (on.has(+m[1])) throw Object.assign(new Error('cannot rebind existing socket'), { refused: true }); // as adb.reverse reports a FAIL
       on.set(+m[1], +m[2]);
       return '';
     }

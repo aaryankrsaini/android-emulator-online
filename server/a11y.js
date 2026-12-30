@@ -108,6 +108,9 @@ class A11y {
         (res) => {
           const chunks = [];
           res.on('data', (c) => chunks.push(c));
+          // The helper or the phone stopped halfway through its answer: no 'end' comes, so without this the
+          // request (and a sign-in waiting on it) would hang for good.
+          res.on('close', () => !res.complete && reject(new Error('helper connection lost')));
           res.on('end', () => {
             let json = {};
             try {
@@ -144,7 +147,9 @@ class A11y {
   // Locate a node seen in a screen read. Native text fields by their order on screen (a keyboard sliding up moves
   // them but does not reorder them), buttons by their label, custom inputs and anything else by their exact bounds.
   xpathFor(node) {
-    if (node.nativeEditable !== false && node.editable && node.ei) return `(//*[contains(@class,'EditText')])[${node.ei}]`;
+    // Numbered like parseHierarchy numbers them (EditText and AutoCompleteTextView): counting only EditText put an
+    // e-mail address typed into an AutoCompleteTextView into the password box below it.
+    if (node.nativeEditable !== false && node.editable && node.ei) return `(//*[contains(@class,'EditText') or contains(@class,'AutoCompleteTextView')])[${node.ei}]`;
     if (node.label && node.clickable && !node.customInput) return `(//*[(@content-desc=${xq(node.label)} or @text=${xq(node.label)}) and @clickable='true'])[1]`;
     return `//*[@bounds=${xq(node.bounds)}${node.cls ? ` and @class=${xq(node.cls)}` : ''}]`;
   }

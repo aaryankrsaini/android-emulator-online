@@ -112,6 +112,14 @@
       }
       if (!this.decoder || this.decoder.state !== 'configured') return;
       const key = (flags & 2) !== 0;
+      // A hidden tab decodes nothing but keyframes: the phone keeps streaming for a while (PAUSE_HIDDEN_SECONDS) so a
+      // quick tab switch is instant, but decoding every frame for nobody cost about a CPU core on a slow PC. Coming
+      // back asks for a fresh keyframe (see visibilitychange).
+      if (document.hidden && !key) {
+        this.needKey = true;
+        this.skippedHidden = true;
+        return;
+      }
       if (this.needKey && !key) return;
       if (!key && this.decoder.decodeQueueSize > 6) {
         // Decoder is falling behind: drop to the next keyframe rather than lag.
@@ -257,6 +265,10 @@
     // Hidden tab: the server stops the video and, after a while, freezes the phone. Shown again: it wakes it.
     send({ t: 'visibility', hidden: document.hidden });
     renderStatus();
+    if (!document.hidden && video.skippedHidden) {
+      video.skippedHidden = false;
+      send({ t: 'reset-video' }); // frames were skipped while hidden: a keyframe brings the picture back at once
+    }
     if (!document.hidden && video.pending) {
       const f = video.pending;
       video.pending = null;
@@ -413,20 +425,29 @@
       if (fps > 0) parts.push(`${fps} fps`);
     }
     const line = $('metaLine');
+    if (line.hidden) return; // not shown on this page: nothing to redraw every second
     // Spaced apart by the layout (no separator characters); the green dot shows the stream is live.
     line.replaceChildren(...parts.map((p) => el('span', {}, p)));
     line.classList.toggle('live', state === 'running' && rtt !== null);
   }
 
-  function overlay(title, sub, { busy = true, actions = [], showIcon = true, watch = false } = {}) {
+  let ovIconFor = null;
+  function overlay(title, sub, { busy = true, actions = [], showIcon = true, watch = false, pass = false } = {}) {
     const ov = $('overlay');
     ov.classList.remove('gone');
     ov.classList.toggle('static', !busy);
     ov.classList.toggle('watch', watch);
+    ov.classList.toggle('pass', pass); // taps go through to the phone around the note
     $('ovTitle').textContent = title;
     $('ovSub').textContent = sub || '';
     $('ovSub').hidden = !sub;
-    $('ovIcon').replaceChildren(showIcon && app ? icon(app, 64) : '');
+    // Only when it changes: the overlay is redrawn every second while a phone starts (5 times a second while signing
+    // in), and a new icon each time restarted its breathing animation, so it jumped back to full size every second.
+    const want = showIcon && app ? app : null;
+    if (want !== ovIconFor) {
+      ovIconFor = want;
+      $('ovIcon').replaceChildren(want ? icon(want, 64) : '');
+    }
     // Leave buttons alone when they are the same ones: the sign-in box redraws 5 times a second for its timer, and a
     // button replaced between press and release never gets the click.
     const box = $('ovActions');
@@ -492,6 +513,11 @@
         if (login && login.state === 'working') {
           const s = ((Date.now() - (login.startedAt || Date.now())) / 1000).toFixed(1);
           return overlay(`Signing in as ${login.label}`, `${login.step || 'Starting'}, ${s} s`, { watch: true, actions: [stopLoginBtn] });
+        }
+        // Paused for the person (a one-time code, a CAPTCHA): the phone takes their taps and typing, and a small note
+        // says what to do; the sign-in carries on by itself once they are past that screen.
+        if (login && login.state === 'waiting') {
+          return overlay(`Your turn on the phone`, login.message || '', { busy: false, watch: true, pass: true, showIcon: false, actions: [stopLoginBtn] });
         }
         if (login && login.state === 'failed') {
           return overlay(`Couldn’t sign in as ${login.label}`, login.message, {
@@ -674,7 +700,7 @@
       'div',
       { class: 'seg', role: 'group', 'aria-label': label },
       ...options.map(([value, text]) =>
-        el('button', { class: `seg-btn${value === current ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(value === current), onclick: () => pick(value) }, text),
+        el('button', { class: `seg-btn${value === current ? ' is-on' : ''}`, type: 'button', 'aria-pressed': String(value === current), 'data-key': `${label}:${value}`, onclick: () => pick(value) }, text),
       ),
     );
   const action = (text, title, run) =>
@@ -722,7 +748,14 @@
       }
       if (!isDev) parts.push(action('Copy link', 'Anyone who opens it gets their own phone', copyLink));
     }
+    // The menu is rebuilt in place: keep the keyboard on the same button, or focus fell to the page and Tab then went
+    // to the phone, leaving no way back to the header without a mouse.
+    const focusedKey = document.activeElement && $('deviceMenu').contains(document.activeElement) ? document.activeElement.dataset.key : null;
     $('deviceMenu').replaceChildren(...parts);
+    if (focusedKey) {
+      const again = [...$('deviceMenu').querySelectorAll('[data-key]')].find((b) => b.dataset.key === focusedKey);
+      if (again) again.focus();
+    }
     $('device').hidden = !parts.length || state === 'missing' || state === 'unsupported';
     const kind = phoneKinds.length >= 2 && phoneNow ? `${kindName(phoneNow)} ` : '';
     const shape = displayPref.size === 'tablet' ? 'tablet' : 'phone';
@@ -739,6 +772,8 @@
     $('deviceBtn').setAttribute('aria-expanded', 'false');
   }
   function chooseDisplay(group, value) {
+    // While the connection is down the choice could not reach the phone, and was lost without a word.
+    if (!ws || ws.readyState !== 1) return toast('The phone is reconnecting. Pick again in a moment.');
     if (group === 'orient') orientPickedAt = Date.now();
     displayPref = { ...displayPref, [group]: value };
     prefs.set(DISPLAY_KEY, JSON.stringify(displayPref));
@@ -1224,6 +1259,8 @@
     'wheel',
     (e) => {
       e.preventDefault();
+      // A trackpad pinch arrives as a wheel with Ctrl held (so does Ctrl+wheel): it must not scroll the app.
+      if (e.ctrlKey) return;
       if (!live()) return;
       glide.add(e);
     },
@@ -1249,6 +1286,9 @@
     // In the header, a menu or the app list below, Tab, arrows, Enter and Space work the page, so it can be used from
     // the keyboard. Letters still go to the phone; so does everything else (the screen, the tools, the accounts).
     if (t.closest && t.closest('.bar, .menu, .library') && PAGE_KEYS.has(e.key)) return;
+    // Tab on a tool or account button moves along the page: sent to the phone, those buttons could not be reached
+    // from the keyboard past the first one. On the screen itself Tab still goes to the phone.
+    if (e.key === 'Tab' && t !== canvas && t.closest && t.closest('button, a')) return;
     if (t.closest && t.closest('button, a') && (e.key === 'Enter' || e.key === ' ')) return;
     // AltGr (Ctrl+Alt on Windows) types characters such as @ € { [ \ ~ on many keyboard layouts: that is text.
     const altGr = (e.getModifierState && e.getModifierState('AltGraph')) || (e.ctrlKey && e.altKey && e.key.length === 1);
@@ -1442,7 +1482,7 @@
   }
 
   function accountRow(a) {
-    const busy = Boolean(login && login.state === 'working');
+    const busy = Boolean(login && (login.state === 'working' || login.state === 'waiting'));
     const isBusy = busy && login.id === a.id;
     const isCurrent = !busy && currentAccount === a.id;
     const stateEl = el('span', { class: 'acct-state' });
@@ -1754,7 +1794,13 @@
 
     const note = el('p', { class: 'extras-note' }, 'Typed before the username, for apps that first ask for something like an organisation code.');
     const extras = el('div', { class: 'extras' }, note);
-    const sync = () => (note.hidden = !extras.querySelector('.extra-row'));
+    // Up to 4 steps can be saved (the server refuses more), so "Add a step" goes away at the fourth.
+    let addBtn = null;
+    const sync = () => {
+      const rows = extras.querySelectorAll('.extra-row').length;
+      note.hidden = !rows;
+      if (addBtn) addBtn.hidden = rows >= 4;
+    };
     const addExtra = (e = { label: '', value: '' }) => {
       const remove = el('button', { class: 'icon-btn', type: 'button', title: 'Remove this step', 'aria-label': 'Remove this step' });
       remove.innerHTML = ICON_X;
@@ -1779,9 +1825,10 @@
         el('label', { for: ids[2] }, 'Password'), el('div', { class: 'pw' }, pass, eye)),
       extras,
       el('div', { class: 'acct-edit-foot' },
-        el('button', { class: 'link-btn', type: 'button', onclick: () => addExtra().querySelector('input').focus() }, 'Add a step before the username'),
+        (addBtn = el('button', { class: 'link-btn', type: 'button', onclick: () => addExtra().querySelector('input').focus() }, 'Add a step before the username')),
         el('button', { class: 'btn btn-quiet', type: 'button', onclick: () => box.remove() }, 'Remove')),
     );
+    sync();
     box.dataset.id = a.id || '';
     return box;
   }

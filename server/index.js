@@ -72,13 +72,14 @@ let version = null; // the version this server was started with
 currentVersion(cfg.ROOT).then((v) => (version = v));
 const UPDATE_FILE = path.join(cfg.DATA, 'update.json'); // written by scripts/update.js
 let updateCheck = { until: 0, result: null };
+let updateSeen = false; // the last answer GitHub gave: a check that fails (offline for a moment) must not hide the button
 function updateAvailable() {
   if (!cfg.CHECK_UPDATES) return false;
   if (Date.now() > updateCheck.until) {
-    const mine = { until: Date.now() + 6 * 3600000 };
-    mine.result = checkForUpdate(cfg.ROOT).then((r) => r.available, () => {
-      mine.until = Date.now() + 15 * 60000; // offline, or not a copy that can be updated: ask again later
-      return false;
+    const mine = { until: Date.now() + 3 * 3600000 };
+    mine.result = checkForUpdate(cfg.ROOT).then((r) => (updateSeen = r.available), () => {
+      mine.until = Date.now() + 2 * 60000; // offline, or not a copy that can be updated: ask again soon
+      return updateSeen;
     });
     updateCheck = mine;
   }

@@ -239,10 +239,17 @@
     Handset.toast('Updated to the latest version.');
   }
   if (!$('devWay').hidden) {
-    api('/api/update').then((u) => {
+    // Asked again while the page stays open, so the button appears on its own (the server asks GitHub every 3 hours).
+    const lookForUpdate = async () => {
+      if (document.hidden || armed || updateBtn.disabled) return;
+      const u = await api('/api/update').catch(() => null);
+      if (!u || armed || updateBtn.disabled) return; // clicked in the meantime
       if (u.state === 'running') followUpdate();
       else updateBtn.hidden = !u.available;
-    }).catch(() => {});
+    };
+    lookForUpdate();
+    setInterval(lookForUpdate, 60000);
+    document.addEventListener('visibilitychange', lookForUpdate);
   }
 
   renderLibrary();

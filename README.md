@@ -140,7 +140,7 @@ Each person who clones this runs their own copy. Uploaded apps, saved accounts a
 
 ### Update to the latest version
 
-**Click Update.** When a new version is out, an **Update** button appears at the top of the home page. One click downloads it, restarts the site and reloads the page.
+**Click Update.** When a new version is out, an **Update** button appears at the top of the home page by itself, within about 3 hours. One click downloads it, restarts the site and reloads the page.
 
 Or run one command in the project folder:
 

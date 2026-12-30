@@ -1,7 +1,7 @@
 // Reads app metadata and the launcher icon out of APKs, and unpacks .apks/.xapk bundles.
 const fs = require('fs');
 const path = require('path');
-const { AAPT2 } = require('./config');
+const { AAPT2, LOW_END } = require('./config');
 const { run } = require('./util');
 const { Zip } = require('./zip');
 
@@ -229,12 +229,19 @@ async function unpackBundle(bundle, dir) {
     await zip.close();
   }
 
-  const parts = [];
-  for (const name of names) {
-    if (obbs.some((o) => o.file === name)) continue;
-    const info = await badging(path.join(dir, name)).catch(() => null);
-    if (info) parts.push({ name, info });
-  }
+  // Every piece is read by aapt2, a few at a time: one after another, a bundle with 20 pieces (languages, screen
+  // densities) spent 20 aapt2 starts, 0.3-1 s each on a busy Windows PC, before its install could begin.
+  const pieces = names.filter((name) => !obbs.some((o) => o.file === name));
+  const read = new Array(pieces.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < pieces.length) {
+      const i = next++;
+      read[i] = await badging(path.join(dir, pieces[i])).catch(() => null);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(LOW_END ? 2 : 4, pieces.length) }, worker));
+  const parts = pieces.map((name, i) => ({ name, info: read[i] })).filter((p) => p.info);
   const base = parts.find((p) => !p.info.split) || parts.find((p) => p.info.activity);
   if (!base) throw new Error('Could not find the base APK inside this bundle.');
 

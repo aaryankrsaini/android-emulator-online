@@ -483,6 +483,22 @@
   }
   setInterval(() => state === 'queued' && status.starting && !document.hidden && render(), 1000);
 
+  // While the app installs: how long it has taken so far and, once this PC has timed an install, about how long is
+  // left, ticking every second, so a big app never looks stuck.
+  let installingAt = 0; // when the install began, by this browser's clock
+  function installNote() {
+    const i = status.install;
+    if (!i) return 'Large apps can take a little while.';
+    const secs = Math.max(0, Math.round((Date.now() - installingAt) / 1000));
+    if (i.expected) {
+      const left = Math.round(i.expected / 1000) - secs;
+      if (left >= 2) return `About ${left} s left.`;
+      return `Almost done, ${secs} s so far.`;
+    }
+    return secs < 3 ? 'Large apps can take a little while.' : `${secs} s so far. Large apps can take a little while.`;
+  }
+  setInterval(() => state === 'installing' && status.install && !document.hidden && render(), 1000);
+
   function render() {
     renderMeta();
     // No phone to end or set up when the app does not exist or this browser cannot show the stream.
@@ -505,7 +521,7 @@
             : status.position > 1 ? `You are number ${status.position} in line.` : status.position === 1 ? 'You are next in line.' : '',
         );
       case 'installing':
-        return overlay(status.message || 'Installing', 'Large apps can take a little while.');
+        return overlay(status.message || 'Installing', installNote());
       case 'launching':
         return overlay(status.message || 'Opening', '');
       case 'running':
@@ -979,6 +995,7 @@
         }
         const was = state;
         if (msg.starting) startingAt = Date.now() - msg.starting.elapsed;
+        if (msg.install) installingAt = Date.now() - msg.install.elapsed;
         setState(msg.state, msg);
         if (inUse && msg.state !== was) inUse.refresh(); // the list's line for this phone (starting, running, ended)
         onPhoneStatus(msg);

@@ -4,6 +4,7 @@ const path = require('path');
 const { pipeline } = require('stream/promises');
 const { Transform } = require('stream');
 const { APPS_DIR, MAX_UPLOAD_MB } = require('./config');
+const crypto = require('crypto');
 const { newId, sha256, log, readJson, writeFileSafe } = require('./util');
 const apk = require('./apk');
 
@@ -256,7 +257,42 @@ function sizeLimiter(max) {
   });
 }
 
-async function createFromUpload(req, fileName) {
+// The same file uploaded again (the SHA-256 of its bytes): an earlier upload whose files are all still there.
+function sameFile(hash) {
+  if (!hash) return null;
+  for (const m of byRecentUse()) {
+    if (m.hash !== hash || !m.package || !Array.isArray(m.files)) continue;
+    const dir = dirOf(m.id);
+    const parts = [...m.files, ...(m.obbs || []).map((o) => o.file)];
+    if (parts.every((f) => fs.existsSync(path.join(dir, f)))) return m;
+  }
+  return null;
+}
+
+// Two uploads of the very same file: a phone that holds one holds the other (see sessions.installOn).
+function sameBuild(idA, app) {
+  if (!app || !idA) return false;
+  if (idA === app.id) return true;
+  const other = get(idA);
+  return Boolean(other && app.hash && other.hash === app.hash && other.package === app.package);
+}
+
+// The icon's files of an earlier upload, to copy along with it.
+const iconFiles = (icon) => (!icon ? [] : icon.kind === 'image' ? [icon.file] : [icon.fg && icon.fg.file, icon.bg && icon.bg.file]).filter(Boolean);
+
+// A file of an earlier upload, for a new upload of the same file: linked (instant, no extra space) where the disk
+// allows it, else copied.
+async function linkOrCopy(from, to) {
+  try {
+    await fs.promises.link(from, to);
+  } catch {
+    await fs.promises.copyFile(from, to);
+  }
+}
+
+// `onRead(meta)` is called as soon as the package has been read, before its icon is pulled out, so installing it on a
+// phone can start that much sooner (index.js: sessions.prepareFor).
+async function createFromUpload(req, fileName, { onRead } = {}) {
   const ext = path.extname(fileName).toLowerCase();
   if (ext === '.aab') {
     throw Object.assign(new Error('.aab files cannot be installed directly. Build an APK (or a universal .apks with bundletool) and upload that.'), { status: 400 });
@@ -269,14 +305,48 @@ async function createFromUpload(req, fileName) {
   const dir = dirOf(id);
   fs.mkdirSync(dir, { recursive: true });
   const upload = path.join(dir, `upload${ext}`);
+  const t0 = Date.now();
+  const took = {};
+  const mark = (name, since) => (took[name] = ((Date.now() - since) / 1000).toFixed(1));
   try {
-    await pipeline(req, sizeLimiter(max), fs.createWriteStream(upload));
+    // Fingerprinted while it arrives (about 1 s per GB even on a slow PC), so the same file again is known at once.
+    const digest = crypto.createHash('sha256');
+    const hasher = new Transform({
+      transform(chunk, _enc, done) {
+        digest.update(chunk);
+        done(null, chunk);
+      },
+    });
+    await pipeline(req, sizeLimiter(max), hasher, fs.createWriteStream(upload));
+    const hash = digest.digest('hex');
+    mark('received', t0);
     const head = Buffer.alloc(4);
     const fh = await fs.promises.open(upload, 'r');
     await fh.read(head, 0, 4, 0);
     await fh.close();
     if (head.readUInt32LE(0) !== 0x04034b50) throw Object.assign(new Error('This file is not a valid Android package.'), { status: 400 });
 
+    const ownerKey = newId(18);
+    const fresh = { id, ownerHash: sha256(ownerKey), fileName: path.basename(fileName), hash, createdAt: Date.now(), shotAt: null };
+
+    // The same file as an earlier upload: its files and what was read from it are reused, so nothing is read again,
+    // and phones that already have it installed don't install it again.
+    const twin = sameFile(hash);
+    if (twin) {
+      const t1 = Date.now();
+      const from = dirOf(twin.id);
+      for (const f of [...twin.files, ...(twin.obbs || []).map((o) => o.file), ...iconFiles(twin.icon)]) await linkOrCopy(path.join(from, f), path.join(dir, f));
+      await fs.promises.unlink(upload);
+      const { name, package: pkg, versionName, versionCode, minSdk, targetSdk, abis, activity, files, obbs, size, icon } = twin;
+      const meta = { ...fresh, name, package: pkg, versionName, versionCode, minSdk, targetSdk, abis, activity, files, ...(obbs ? { obbs } : {}), size, icon };
+      save(meta);
+      if (onRead) onRead(meta);
+      mark('reused', t1);
+      log('apps', `uploaded ${meta.name} (${meta.package} ${meta.versionName}) as ${id}: the same file as ${twin.id}, so nothing was read again (received in ${took.received}s, ready ${((Date.now() - t0) / 1000).toFixed(1)}s after the upload began)`);
+      return { app: publicView(meta), ownerKey };
+    }
+
+    const t1 = Date.now();
     let info;
     let files;
     let baseFile;
@@ -294,19 +364,12 @@ async function createFromUpload(req, fileName) {
       obbs = bundle.obbs || [];
       baseFile = bundle.base;
     }
-
-    const icon = await apk.extractIcon(path.join(dir, baseFile), info, dir).catch((e) => {
-      log('apk', `icon extraction failed for ${info.package}: ${e.message}`);
-      return null;
-    });
+    mark('read', t1);
     let size = 0;
     for (const f of [...files, ...obbs.map((o) => o.file)]) size += fs.statSync(path.join(dir, f)).size;
 
-    const ownerKey = newId(18);
     const meta = {
-      id,
-      ownerHash: sha256(ownerKey),
-      fileName: path.basename(fileName),
+      ...fresh,
       name: info.name,
       package: info.package,
       versionName: info.versionName,
@@ -318,14 +381,23 @@ async function createFromUpload(req, fileName) {
       files,
       ...(obbs.length ? { obbs } : {}),
       size,
-      icon,
-      createdAt: Date.now(),
-      shotAt: null,
+      icon: null,
     };
+    // Saved, and the install started, before the icon: pulling it out of a big app can take a second or two.
     save(meta);
-    log('apps', `uploaded ${meta.name} (${meta.package} ${meta.versionName}) as ${id}`);
+    if (onRead) onRead(meta);
+
+    const t2 = Date.now();
+    meta.icon = await apk.extractIcon(path.join(dir, baseFile), info, dir).catch((e) => {
+      log('apps', `icon extraction failed for ${info.package}: ${e.message}`);
+      return null;
+    });
+    mark('icon', t2);
+    if (meta.icon) save(meta);
+    log('apps', `uploaded ${meta.name} (${meta.package} ${meta.versionName}) as ${id} (received in ${took.received}s, read in ${took.read}s, icon in ${took.icon}s)`);
     return { app: publicView(meta), ownerKey };
   } catch (e) {
+    cache.delete(id);
     // Windows may still hold the half-written file for a moment: retry, and never hide the real error behind this one.
     try {
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -366,4 +438,4 @@ function saveScreenshot(id, png) {
 
 const installFiles = (meta) => meta.files.map((f) => path.join(dirOf(meta.id), f));
 
-module.exports = { MAX_EXTRAS, DEV_PHONE, get, listLocal, recent, setRemoved, publicView, createFromUpload, remove, filePath, saveScreenshot, installFiles, validId, ownerAccounts, setAccounts, account, stateFile, rememberLoginTexts, rememberFillMode };
+module.exports = { MAX_EXTRAS, DEV_PHONE, get, sameBuild, listLocal, recent, setRemoved, publicView, createFromUpload, remove, filePath, saveScreenshot, installFiles, validId, ownerAccounts, setAccounts, account, stateFile, rememberLoginTexts, rememberFillMode };

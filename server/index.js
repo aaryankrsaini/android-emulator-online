@@ -204,10 +204,10 @@ async function route(req, res) {
     } catch {
       return json(res, 400, { error: 'The file name could not be read.' }); // a broken % code used to end in a 500
     }
-    const result = await store.createFromUpload(req, name);
-    // It is opened right away: start installing it on a spare phone now, while the browser moves to its page.
-    const meta = result && result.app && store.get(result.app.id);
-    if (meta) sessions.prepareFor(meta);
+    // It is opened right away: the spare it will most likely get wakes while the file arrives, and installing it
+    // there starts as soon as the package has been read (before its icon), while the browser moves to its page.
+    if (/\.(apk|apks|xapk|apkm)$/i.test(name)) sessions.wakeForUpload();
+    const result = await store.createFromUpload(req, name, { onRead: (meta) => sessions.prepareFor(meta) });
     return json(res, 201, result);
   }
   // The phone settings last chosen on this PC (kind of phone, phone or tablet screen, orientation), so every

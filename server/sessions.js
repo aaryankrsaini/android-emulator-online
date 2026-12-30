@@ -15,6 +15,8 @@ const { newId, sha256, log, sleep, readJson, writeFileSafe } = require('./util')
 
 const KEYCODE = { back: 4, home: 3, recents: 187, power: 26, volup: 24, voldown: 25 };
 const SESSIONS_FILE = path.join(cfg.DATA, 'sessions.json');
+const INSTALL_SPEED_FILE = path.join(cfg.DATA, 'install-speed.json');
+const INSTALL_FIXED_MS = 1500; // what any install costs however small the app (adb, package checks)
 const SAFE_NAME = /^[\w.$]+$/;
 // The tablet screen (see setDisplay): a common 10-inch tablet, 800 x 1280 dp (like the Pixel Tablet; iPad Mini is
 // 768 x 1024). Drawn as 640 x 1024 pixels at density 128, the same number of pixels as before, so no extra work for
@@ -69,6 +71,8 @@ class Session {
       position: this.local ? 0 : this.position || 0, // no place in line on this PC: the only other phones are the owner's
       // How long its phone has been starting (ms), and how many starts failed before this one and why.
       starting: this.state === 'queued' && this.starting ? { elapsed: Date.now() - this.starting.since, tries: this.starting.tries, reason: this.starting.reason } : null,
+      // How long the install has run (ms) and, once this PC has timed a few installs, about how long it takes in all.
+      install: this.state === 'installing' && this.installing ? { elapsed: Date.now() - this.installing.since, expected: this.installing.expected || null } : null,
       expiresAt: this.expiresAt,
       account: this.signedInAs || null,
       device: this.device ? { name: 'Pixel 7', android: '15' } : null,
@@ -100,6 +104,9 @@ class SessionManager {
     this.ports = ports; // this PC's servers as localhost on Developer phones
     this.sessions = new Map();
     this.libs = new Map(); // app id -> its native libraries per processor type (see apk.nativeLibs)
+    // How fast this PC installs apps on its phones (bytes per ms, a running average), for the "about N s left" shown
+    // while an app installs. Learned from its own installs and kept across restarts.
+    this.installSpeed = Number(readJson(INSTALL_SPEED_FILE, {}).bytesPerMs) || 0;
     pool.prepareSpare = (device) => this.preinstall(device);    pool.on('change', () => {
       const { booting, full } = pool.stats();
       for (const s of this.sessions.values()) {
@@ -287,33 +294,77 @@ class SessionManager {
 
   // Install an app on a phone, once: the same upload on the same phone again finds it there, or joins the install
   // already under way. A different upload of the same package replaces it. Resolves to { already, joined }.
-  installOn(device, app, plan, { timeout = 10 * 60000 } = {}) {
-    device.installing = device.installing || new Map(); // package -> { appId, promise }
+  // The same file uploaded again counts as the same upload (store.sameBuild): it is not installed a second time.
+  // `advance`: an install ahead of time on a spare (preinstall). Such an install of an older upload is stopped when a
+  // newer upload of the same app needs the phone: it used to finish first, and the new one waited behind it.
+  installOn(device, app, plan, { timeout = 10 * 60000, advance = false } = {}) {
+    device.installing = device.installing || new Map(); // package -> { appId, promise, since, cancel, advance }
     device.installedApps = device.installedApps || {}; // package -> app id, finished installs (kept across restarts)
-    if (device.installedApps[app.package] === app.id) return Promise.resolve({ already: true });
+    if (store.sameBuild(device.installedApps[app.package], app)) return Promise.resolve({ already: true });
     const current = device.installing.get(app.package);
-    if (current && current.appId === app.id) return current.promise.then((r) => ({ ...r, joined: true }));
+    if (current && store.sameBuild(current.appId, app)) return current.promise.then((r) => ({ ...r, joined: true }));
+    if (current && current.advance && !advance) current.cancel();
     delete device.installedApps[app.package]; // being replaced: no longer the one this upload installed
     const before = current ? current.promise.catch(() => {}) : Promise.resolve();
+    const entry = { appId: app.id, since: Date.now(), advance, cancelled: false, child: null };
+    entry.cancel = () => {
+      entry.cancelled = true;
+      if (entry.child) entry.child.kill();
+    };
     const promise = before
-      .then(() => this.installNow(device, app, plan, timeout))
+      .then(() => {
+        if (entry.cancelled) throw new Error('install stopped: a newer upload of this app needs the phone');
+        entry.since = Date.now();
+        return this.installNow(device, app, plan, timeout, (child) => {
+          entry.child = child;
+          if (entry.cancelled) child.kill();
+        });
+      })
       .then(() => {
         device.installedApps[app.package] = app.id;
         this.pool.save();
+        this.noteInstall(app, Date.now() - entry.since);
         return { already: false };
       })
       .finally(() => {
         if (device.installing.get(app.package) && device.installing.get(app.package).promise === promise) device.installing.delete(app.package);
       });
-    device.installing.set(app.package, { appId: app.id, promise });
+    entry.promise = promise;
+    device.installing.set(app.package, entry);
     return promise;
   }
 
-  async installNow(device, app, plan, timeout = 10 * 60000) {
+  // Bytes an install sends to the phone: the APK pieces and any expansion files.
+  installBytes(app) {
+    let bytes = Number(app.size) || 0;
+    if (!bytes) {
+      for (const f of store.installFiles(app)) bytes += fs.statSync(f, { throwIfNoEntry: false })?.size || 0;
+    }
+    return bytes;
+  }
+
+  // Learns this PC's install speed from a finished install (only sizeable ones: a small app is mostly fixed cost).
+  noteInstall(app, ms) {
+    const bytes = this.installBytes(app);
+    if (bytes < 5 * 1024 * 1024 || ms < 500) return;
+    const speed = bytes / Math.max(1, ms - INSTALL_FIXED_MS);
+    this.installSpeed = this.installSpeed ? this.installSpeed * 0.6 + speed * 0.4 : speed;
+    try {
+      writeFileSafe(INSTALL_SPEED_FILE, JSON.stringify({ bytesPerMs: Math.round(this.installSpeed * 100) / 100, at: Date.now() }));
+    } catch {}
+  }
+
+  // About how long installing `app` takes on this PC (ms), or null until an install has been timed here.
+  expectedInstallMs(app) {
+    if (!this.installSpeed) return null;
+    return Math.round(INSTALL_FIXED_MS + this.installBytes(app) / this.installSpeed);
+  }
+
+  async installNow(device, app, plan, timeout = 10 * 60000, onChild = null) {
     const files = store.installFiles(app);
     const flags = ['-r', '-t', ...(cfg.GRANT_PERMISSIONS ? ['-g'] : []), ...(plan && plan.force ? ['--abi', plan.abi] : [])];
     const args = files.length > 1 ? ['install-multiple', ...flags, ...files] : ['install', ...flags, files[0]];
-    const { stdout } = await adb(device.serial, args, { timeout });
+    const { stdout } = await adb(device.serial, args, { timeout, onChild });
     if (!/Success/.test(stdout)) throw Object.assign(new Error(stdout), { stdout });
     // Expansion files from an .xapk go where the app looks for them, as Play would put them.
     for (const o of app.obbs || []) {
@@ -344,7 +395,7 @@ class SessionManager {
       const plan = await this.planFor(device, app).catch(() => null);
       if (!plan || device.state !== 'ready') continue;
       const t0 = Date.now();
-      await this.installOn(device, app, plan, { timeout: 4 * 60000 })
+      await this.installOn(device, app, plan, { timeout: 4 * 60000, advance: true })
         .then((r) => !r.already && log('pool', `${device.serial} installed ${app.name} in advance (${((Date.now() - t0) / 1000).toFixed(1)}s)`))
         .catch((e) => {
           // adb puts the reason (Failure [INSTALL_FAILED_...]) in its output, not in the error's message.
@@ -358,8 +409,9 @@ class SessionManager {
   // A new upload is opened right after it arrives: wake the spare it will most likely get (the kind used last) and
   // start installing, while the browser moves to the phone page and asks for a phone.
   prepareFor(app) {
-    const device = this.pool.devices.find((d) => d.state === 'ready' && d.avd === this.pool.spareAvd);
+    const device = this.spareFor();
     if (!device) return;
+    this.appLibs(app); // read now, not when the phone page asks for it
     (async () => {
       await this.pool.resume(device);
       const plan = await this.planFor(device, app);
@@ -372,6 +424,22 @@ class SessionManager {
         // Not taken after all (the page was closed): freeze it again.
         setTimeout(() => device.state === 'ready' && this.pool.pause(device, { trim: true, spare: true }), 60000); // spare: not once someone took it
       });
+  }
+
+  // The spare a new upload will most likely get: the kind used last.
+  spareFor() {
+    return this.pool.devices.find((d) => d.state === 'ready' && d.avd === this.pool.spareAvd) || null;
+  }
+
+  // An upload has begun: wake the spare it will most likely get now, so it is awake by the time the file has arrived
+  // and been read, instead of starting to wake only then (about 1.5 s from a freeze, more on a busy PC). If nothing
+  // takes it, it is frozen again a minute later, as after prepareFor.
+  wakeForUpload() {
+    const device = this.spareFor();
+    if (!device || !device.paused) return;
+    this.pool.resume(device).catch(() => {});
+    clearTimeout(device.uploadWake);
+    device.uploadWake = setTimeout(() => device.state === 'ready' && !device.installing?.size && this.pool.pause(device, { trim: true, spare: true }), 60000);
   }
 
   // Apps installed in advance that this session doesn't use are removed once its app is running, so the phone holds
@@ -536,7 +604,12 @@ class SessionManager {
       const t0 = Date.now();
       let result;
       try {
-        result = await this.installOn(device, app, plan);
+        const installing = this.installOn(device, app, plan);
+        // Already under way (installed ahead while the page opened): its own start time, so the page counts from there.
+        const entry = device.installing && device.installing.get(app.package);
+        session.installing = { since: entry && store.sameBuild(entry.appId, app) ? entry.since : t0, expected: this.expectedInstallMs(app) };
+        if (entry) this.broadcast(session);
+        result = await installing;
       } catch (e) {
         if (gone()) return;
         const text = `${e.stdout || ''} ${e.stderr || ''} ${e.message}`;
@@ -544,6 +617,7 @@ class SessionManager {
         throw new Error(friendlyInstallError(text));
       }
       if (gone()) return;
+      session.installing = null;
       session.installedAt = Date.now();
       // The sign-in helper (reads screens in ~0.15 s instead of ~2 s) installs and starts now, while the app opens,
       // instead of after: it took 5-8 s, and a sign-in pressed right after the app opened went without it (2026-12-11).

@@ -2,9 +2,10 @@ const crypto = require('crypto');
 const net = require('net');
 const { execFile } = require('child_process');
 
-function run(file, args, { timeout = 60000, encoding = 'utf8', maxBuffer = 256 * 1024 * 1024 } = {}) {
+// `onChild(child)`: the started program, for a caller that may have to stop it (sessions.installOn).
+function run(file, args, { timeout = 60000, encoding = 'utf8', maxBuffer = 256 * 1024 * 1024, onChild = null } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout, encoding, maxBuffer, windowsHide: true }, (err, stdout, stderr) => {
+    const child = execFile(file, args, { timeout, encoding, maxBuffer, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         err.stdout = stdout;
         err.stderr = stderr;
@@ -12,6 +13,7 @@ function run(file, args, { timeout = 60000, encoding = 'utf8', maxBuffer = 256 *
       }
       resolve({ stdout, stderr });
     });
+    if (onChild) onChild(child);
   });
 }
 

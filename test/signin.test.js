@@ -90,3 +90,49 @@ test('"Continue with Google" is never chosen over the e-mail sign-in', async () 
   assert.equal(res.ok, true);
   assert.ok(!app.log.some((l) => /Google|Facebook/.test(l)));
 });
+
+// Switching accounts (2026-12-30): the next account's details on sign-in screens that remember the last one, group a
+// phone number's digits, or draw their own boxes. Each must end signed in, with the box holding exactly this account's
+// value, and the form sent once. Before the fix: the number typed two or three times, or the form sent with the
+// previous account's username.
+async function runUser(name) {
+  const spec = APPS[name]();
+  const app = fakeApp(spec);
+  const res = await signIn({
+    serial: 'emulator-5620', pkg: PKG, io: app.io,
+    fields: [{ label: 'Username', value: spec.user, secret: false }, { label: 'Password', value: 'secret1', secret: true }],
+    prepare: async () => {}, launch: async () => {}, onLoginScreen: async () => {}, cancelled: () => false, onStep: () => {}, onPause: () => {},
+  });
+  app.stop();
+  const box = spec.screens.login.nodes[1].hint;
+  return { res, app, shown: app.value('login', box), sends: app.log.filter((l) => l === 'click Log in').length };
+}
+
+for (const [name, shown, what] of [
+  ['phone', '98765 43210', 'a phone number the app groups as it is typed'],
+  ['customPhoneBare', '98765 43210', 'a phone number in a box the app draws itself'],
+  ['remembered', 'aryan@example.com', 'an e-mail box that still holds the previous account'],
+  ['customRemembered', 'aryan@example.com', 'a box the app draws that still holds the previous account'],
+  ['customUser', 'aryan@example.com', 'an empty box the app draws, showing "Username"'],
+]) {
+  test(`switching accounts: ${what} gets this account's value once, and signs in`, async () => {
+    const { res, app, shown: got, sends } = await runUser(name);
+    assert.equal(got, shown); // was: 98765 4321098765432109876543210, or old.user@example.com
+    assert.equal(sends, 1); // never sent twice, never sent with someone else's username
+    assert.equal(res.ok, true);
+    assert.equal(app.screen, 'home');
+  });
+}
+
+test('switching accounts: a box for something else that the app filled in (an organisation code) is left alone', async () => {
+  const spec = APPS.orgCode();
+  spec.screens.login.nodes[1].prefill = 'ACME';
+  const app = fakeApp(spec);
+  await signIn({
+    serial: 'emulator-5620', pkg: PKG, io: app.io, fields: FIELDS(),
+    prepare: async () => {}, launch: async () => {}, onLoginScreen: async () => {}, cancelled: () => false, onStep: () => {}, onPause: () => {},
+  });
+  app.stop();
+  assert.equal(app.value('login', 'Organisation code'), 'ACME');
+  assert.equal(app.value('login', 'Username'), 'aryan@example.com');
+});

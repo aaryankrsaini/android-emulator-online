@@ -7,10 +7,18 @@ const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').repl
 
 // app: { start: 'screenName', screens: { name: { nodes: [...], loading?: true } }, delays?: {...} }
 // node: { kind: 'text' | 'edit' | 'button' | 'image', label, hint, password, id, cls, go: 'screen' | fn(app) }
+// A box ('edit') may also have: custom (drawn by the app, not an Android text box, as in Flutter or Compose apps),
+// format: 'phone' (the app groups the digits as they are typed: 98765 43210) and prefill (what it already holds, like
+// the last account an app remembers).
+const formats = { phone: (v) => { const d = v.replace(/\D/g, ''); return d.length > 5 ? `${d.slice(0, 5)} ${d.slice(5)}` : d; } };
 function fakeApp(spec) {
   const d = { read: 150, fill: 250, click: 120, nav: 350, server: 900, ...(spec.delays || {}) };
   const app = { screen: spec.start, values: {}, focused: null, reads: 0, fills: 0, clicks: 0, log: [], spec, timers: [] };
   const nodesOf = (name) => (spec.screens[name] || { nodes: [] }).nodes;
+  const prefill = (name) => nodesOf(name).forEach((n, i) => n.prefill && app.values[`${name}:${i}`] === undefined && (app.values[`${name}:${i}`] = n.prefill));
+  prefill(spec.start);
+  const nodeOfKey = (key) => { const [scr, i] = key.split(':'); return nodesOf(scr)[Number(i)]; };
+  const put = (key, v) => { const n = nodeOfKey(key); app.values[key] = n && n.format ? formats[n.format](v) : v; };
   const layout = () => {
     let y = 200;
     return nodesOf(app.screen).map((n, i) => {
@@ -22,10 +30,11 @@ function fakeApp(spec) {
   };
   const xml = () => {
     const rows = layout().map((n) => {
-      const cls = n.cls || (n.kind === 'edit' ? 'android.widget.EditText' : n.kind === 'button' ? 'android.widget.Button' : n.kind === 'image' ? 'android.widget.ImageView' : 'android.widget.TextView');
+      const cls = n.cls || (n.kind === 'edit' ? (n.custom ? 'android.view.View' : 'android.widget.EditText') : n.kind === 'button' ? 'android.widget.Button' : n.kind === 'image' ? 'android.widget.ImageView' : 'android.widget.TextView');
       const value = n.kind === 'edit' ? app.values[n.key] || '' : '';
       const shown = n.kind === 'edit' ? (n.password ? '•'.repeat(value.length) : value) : n.label || '';
       const showingHint = n.kind === 'edit' && !value && n.hint;
+      if (n.custom) return `<node class="${cls}" package="${PKG}" resource-id="${esc(n.id || `${PKG}:id/input_${n.i}`)}" text="${esc(value ? shown : n.placeholder === false ? '' : n.hint)}" hint="" content-desc="" clickable="true" focusable="false" focused="false" password="false" enabled="true" scrollable="false" bounds="[${n.b[0]},${n.b[1]}][${n.b[2]},${n.b[3]}]" />`;
       return `<node class="${cls}" package="${PKG}" resource-id="${esc(n.id || '')}" text="${esc(showingHint ? n.hint : shown)}" hint="${esc(n.hint || '')}" showing-hint="${showingHint ? 'true' : 'false'}" content-desc="${esc(n.desc || '')}" clickable="${n.kind === 'button' || n.kind === 'edit' || n.clickable ? 'true' : 'false'}" focusable="${n.kind === 'edit' ? 'true' : 'false'}" focused="${app.focused === n.key ? 'true' : 'false'}" password="${n.password ? 'true' : 'false'}" enabled="true" scrollable="false" bounds="[${n.b[0]},${n.b[1]}][${n.b[2]},${n.b[3]}]" />`;
     });
     return `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0" width="1080" height="2400">${rows.join('')}</hierarchy>`;
@@ -33,7 +42,7 @@ function fakeApp(spec) {
   // The engine's node -> the app's node: a box by its order among boxes, anything else by where it is.
   const find = (node) => {
     const all = layout();
-    if (node.ei && node.editable) return all.filter((n) => n.kind === 'edit')[node.ei - 1] || null;
+    if (node.ei && node.editable && !node.customInput) return all.filter((n) => n.kind === 'edit' && !n.custom)[node.ei - 1] || null;
     const bounds = node.bounds && node.bounds.match(/\d+/g).map(Number);
     return all.find((n) => bounds && n.b.every((v, i) => v === bounds[i])) || all.find((n) => n.label && n.label === node.label) || null;
   };
@@ -44,6 +53,7 @@ function fakeApp(spec) {
       app.log.push(`screen ${to}`);
       app.screen = to;
       app.focused = null;
+      prefill(to);
       const next = spec.screens[to];
       if (next && next.then) go(next.then, next.after || d.nav);
     }, after);
@@ -70,11 +80,13 @@ function fakeApp(spec) {
     setText: async (node, text) => {
       await sleep(d.fill);
       const n = find(node);
-      if (!n || n.kind !== 'edit') throw new Error('field not found');
+      if (!n || n.kind !== 'edit' || n.custom) throw new Error('field not found');
       app.fills++;
       app.focused = n.key;
-      app.values[n.key] = text;
+      put(n.key, text);
       app.log.push(`fill ${n.hint || n.label}`);
+      // The helper reads the box back and fails when it holds something else (an app that groups digits, say).
+      if (!n.password && !require('../server/autologin').sameValue(app.values[n.key], text)) throw new Error('the field did not take the value');
     },
     click,
     focus: click,
@@ -86,9 +98,13 @@ function fakeApp(spec) {
     },
     tap: (node) => click(node),
     text: async (v) => {
-      if (app.focused) app.values[app.focused] = (app.values[app.focused] || '') + v;
+      if (app.focused) put(app.focused, (app.values[app.focused] || '') + v);
+      app.log.push(`type ${v}`);
     },
-    del: async () => {},
+    // Delete keys, at the end of the box (the engine moves there first).
+    del: async (count = 1) => {
+      if (app.focused) put(app.focused, (app.values[app.focused] || '').slice(0, Math.max(0, (app.values[app.focused] || '').length - count)));
+    },
     clear: async () => {},
     key: async (code) => {
       app.log.push(`key ${code}`);
@@ -177,6 +193,21 @@ const APPS = {
     perm: { nodes: [T('Allow Demo to send you notifications?', { id: 'com.android.permissioncontroller:id/permission_message' }), B('Allow', 'login', { id: 'com.android.permissioncontroller:id/permission_allow_button' }), B("Don't allow", 'login', { id: 'com.android.permissioncontroller:id/permission_deny_button' })] },
     login: { nodes: [T('Log in'), E('Email'), E('Password', { password: true }), B('Log in', (a) => passwordOk(a), { server: true })] },
     home: HOME } }),
+  // Sign-in screens from account switching: the app may remember the last account, group a phone number's digits,
+  // or draw its own boxes. Each signs in only with exactly `user` and secret1.
+  phone: () => userApp(E('Phone number', { format: 'phone' }), '9876543210'),
+  remembered: () => userApp(E('Email', { prefill: 'old.user@example.com' }), 'aryan@example.com'),
+  customUser: () => userApp(E('Username', { custom: true }), 'aryan@example.com'),
+  customRemembered: () => userApp(E('Username', { custom: true, prefill: 'old.user@example.com' }), 'aryan@example.com'),
+  customPhone: () => userApp(E('Mobile number', { custom: true, format: 'phone' }), '9876543210'),
+  customPhoneBare: () => userApp(E('Mobile number', { custom: true, format: 'phone', placeholder: false }), '9876543210'),
 };
+function userApp(box, user) {
+  const ok = (a) => ((a.value('login', box.hint) || '').replace(/\s/g, '') === user && a.value('login', 'Password') === 'secret1' ? 'home' : 'loginError');
+  return { start: 'login', user, screens: {
+    login: { nodes: [T('Log in to Demo'), box, E('Password', { password: true }), B('Log in', ok, { server: true }), T('Forgot password?')] },
+    loginError: { nodes: [T('Log in to Demo'), T('Incorrect details'), B('Try again', 'login')] },
+    home: HOME } };
+}
 
 module.exports = { fakeApp, APPS, PKG, sleep };

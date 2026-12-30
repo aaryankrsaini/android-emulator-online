@@ -84,6 +84,26 @@ const BROWSERS = /^(com\.android\.chrome|com\.chrome\.(beta|dev|canary)|org\.chr
 
 const cleanText = (s) => String(s || '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 const digitsOnly = (s) => String(s || '').replace(/\D+/g, '');
+// A phone number or other number-like value (digits, with spaces, dashes, dots, brackets or a leading +).
+const NUMBER_LIKE = /^\+?[\d\s().-]{6,}$/;
+// Whether a box shows `value` the way an app may show it: digits grouped (98765 43210), with its country code in front
+// (+91 98765 43210), or an e-mail address in other capitals or with spaces around it. Comparing only exact text made
+// the sign-in "retype" a number the app had taken (each retype typed it again, after what was there) and then give up.
+function sameValue(shown, value) {
+  const a = String(shown || '');
+  const b = String(value || '');
+  if (a === b) return true;
+  if (NUMBER_LIKE.test(b) && NUMBER_LIKE.test(a)) {
+    const da = digitsOnly(a);
+    const db = digitsOnly(b);
+    return da === db || (da.length > db.length && da.length - db.length <= 3 && da.endsWith(db) && /^\s*\+/.test(a));
+  }
+  if (b.includes('@')) return a.trim().toLowerCase() === b.trim().toLowerCase();
+  return false;
+}
+// A box for who signs in (an e-mail, a username, a phone number), not for something else on the form.
+const IDENTITY_FIELD = /e-?mail|user ?name|user ?id|login|log ?in|sign ?in|phone|mobile|account|^\s*id\s*$/i;
+const NOT_IDENTITY_FIELD = /organi[sz]ation|company|workspace|tenant|domain|server|url|\bcode\b|captcha/i;
 
 // One pattern per attribute name, made once: building them anew for every attribute of every node cost about a
 // quarter of each screen read, which runs up to 10 times a second while signing in.
@@ -225,6 +245,9 @@ function promoteCustomInputs(all, screenArea, rememberedCustom) {
     } else {
       n.placeholder = n.label;
       if (!n.hint) n.hint = n.label;
+      // A box the app draws itself shows its placeholder ("Username") as its text while it is empty: it is empty. It
+      // used to count as filled in, so the username was never typed and the form was sent without it.
+      if (CUSTOM_INPUT_LABEL.test(n.clean)) n.text = '';
     }
   }
 }
@@ -710,6 +733,9 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
         await tapKeypad(digits, keypad, from, digitsOnly(field.text));
         return { ok: true, digits };
       }
+      // What it holds (another account the app remembered, or an earlier try) goes first: typed after it, the value
+      // came out twice ("old.useraryan@…", or the number two times).
+      if (field.text) await erase(field.text.length);
       await io.text(value);
       return { ok: true };
     }
@@ -728,6 +754,17 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
   };
   const plain = fields.filter((f) => !f.secret && f.value !== '');
   const secret = fields.filter((f) => f.secret && f.value !== '');
+  // A box that already holds someone else's username, e-mail or number (apps remember the last account on their
+  // sign-in screen): it gets this account's, instead of being skipped as filled in. Skipped, the form was sent with
+  // the previous account's username and this account's password, a failed sign-in on the app's server.
+  // Only the username goes over such a box, only on a box for who signs in, and never over a value of this sign-in.
+  const replacesRemembered = (box, value) => {
+    if (!value || box.password || isCaptcha(box) || !/^user ?name$/i.test(value.label || '')) return false;
+    if (st.typedPlain.some((v) => sameValue(box.text, v)) || plain.some((f) => sameValue(box.text, f.value))) return false;
+    const about = `${box.hint} ${box.placeholder || ''} ${fieldName(box)}`;
+    if (NOT_IDENTITY_FIELD.test(about)) return false;
+    return IDENTITY_FIELD.test(about) || box.text.includes('@') || NUMBER_LIKE.test(box.text);
+  };
   const loginLabels = new Set();
   const uiSig = (u) => (u ? u.nodes.map((n) => `${n.clean}:${n.bounds}:${n.editable ? 1 : 0}`).join('|') : '');
   const entryKey = (n) => `${n.clean}|${n.bounds}`;
@@ -1066,8 +1103,8 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       let missed = false;
       const filled = [];
       for (const [index, target] of inputs.entries()) {
-        if (target.text !== '') continue;
         const value = target.password ? secret[st.si] : plain[st.pi];
+        if (target.text !== '' && !replacesRemembered(target, value)) continue;
         if (!value) continue;
         check();
         onStep(`Entering ${value.label.toLowerCase()}`);
@@ -1104,7 +1141,7 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
       const matchesValue = (n, f) => {
         if (!n) return false;
         if (f.password) return n.text.length === f.value.length;
-        if (n.text === f.value) return true;
+        if (sameValue(n.text, f.value)) return true;
         if (f.digits && digitsOnly(n.text) === f.digits) return true;
         // Custom canvas-drawn input that stayed at empty placeholder after keypad taps: do not double-tap blindly.
         if (f.customInput && f.digits && n.text === '') return true;
@@ -1140,7 +1177,10 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
             await press(field, back);
             await sleep(150);
             if (backKeypad && f.digits) await tapKeypad(f.digits, backKeypad, back, digitsOnly(field.text));
-            else await io.text(f.value);
+            else {
+              if (field.text) await erase(field.text.length); // never type after what is there
+              await io.text(f.value);
+            }
             continue;
           }
           if (io.setText && (await io.setText(field, f.value).then(() => true, () => false))) continue;
@@ -1338,4 +1378,4 @@ async function signIn({ serial, pkg, prepare, launch, fields, io, onStep, onLogi
   return { ok: false, message: 'Signing in took too long. Finish it on the phone.' };
 }
 
-module.exports = { signIn, typeText, readScreen, looksSignedOut, onSignInScreen, grantEverything, shellQuote, keyboardShown, parseHierarchy };
+module.exports = { sameValue, signIn, typeText, readScreen, looksSignedOut, onSignInScreen, grantEverything, shellQuote, keyboardShown, parseHierarchy };

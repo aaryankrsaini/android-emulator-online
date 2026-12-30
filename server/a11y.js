@@ -169,7 +169,8 @@ class A11y {
     }
     if (!ok) throw new Error('the field did not take focus');
     await this.call('POST', `/element/${id}/value`, { text, replace: true }, 10000);
-    const holds = (got) => (node.password ? got.length === text.length : got === text);
+    // The value as the app shows it: a number it groups (98765 43210) has been taken too.
+    const holds = (got) => (node.password ? got.length === text.length : require('./autologin').sameValue(got, text));
     for (let i = 0; i < 15; i++) {
       const got = await this.call('GET', `/element/${id}/text`, null, 5000);
       if (holds(typeof got === 'string' ? got : '')) return;
